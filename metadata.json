@@ -1,0 +1,8 @@
+{
+  "name": "COLOSSAL: TITANFALL",
+  "description": "1-10 player cooperative 3D monster-hunting action game where squads pilot specialized military vehicles, climb titans taller than the Burj Khalifa, fight horror creatures, and breach their skulls to destroy them from within.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
