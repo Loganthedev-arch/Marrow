@@ -11,6 +11,16 @@ import type {
   RemotePlayerState,
   VehicleId,
 } from '../types/game';
+import type {
+  HostEnemiesStatePacket,
+  HostWorldStatePacket,
+  MinigunSlotKey,
+  NetRole,
+  NetworkEnemy,
+  NetworkRoomState,
+  ReliableP2PMessage,
+} from '../types/net';
+import { indexToEnemyType } from './net/codec';
 import { soundEngine } from './audio';
 import { ENEMIES, getBossById, getVehicleById } from './data';
 import {
@@ -136,6 +146,57 @@ export interface EngineCallbacks {
   onBossDamageNetwork?: (armorDmg: number, hpDmg: number, skullDmg: number, phase: MissionPhase) => void;
   onPuzzleNetwork?: (nodeId: string, activated: boolean, charge: number, phase: MissionPhase) => void;
   onPlayerSyncNetwork?: (state: Partial<RemotePlayerState>) => void;
+  // P2P WebRTC & Multi-Crew Callbacks
+  onPeerStateFrame?: (state: {
+    onFoot: boolean;
+    vehicleEntityId: string | null;
+    seatIndex: number;
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    pitch: number;
+    climbPitch: number;
+    grappled: boolean;
+    onTitanSurface: boolean;
+    climbAltitude: number;
+    climbAngle: number;
+    turretYaw: number;
+    gunPitch: number;
+    steerInput: number;
+    throttleInput: number;
+    activeMinigunSlot: MinigunSlotKey;
+    loaderTurnedAround: boolean;
+    minigunSpin: number;
+    hp: number;
+    downed: boolean;
+    falling: boolean;
+  }) => void;
+  onHostWorldBroadcast?: (simTimeSeconds: number, titanActionTimer: number, titanShaking: boolean) => void;
+  onHostEnemiesBroadcast?: (simTimeSeconds: number, enemies: NetworkEnemy[]) => void;
+  onHostBossSync?: (params: {
+    bossHp: number;
+    bossArmor: number;
+    skullArmor: number;
+    phase: MissionPhase;
+    titanShaking: boolean;
+    titanAttackWarning: string | null;
+    bossStunTimer: number;
+    bossMarkedTimer: number;
+    destroyedBuildingsMask: number;
+  }) => void;
+  onHostVehicleHit?: (vehicleEntityId: string, newHp: number, hitImpulse: number) => void;
+  onWeaponFireNetwork?: (payload: Omit<Extract<ReliableP2PMessage, { type: 'weapon:fire' }>, 'type' | 'epoch' | 'shooterId'>) => void;
+  onShellLoadedNetwork?: (vehicleEntityId: string, delta: number) => void;
+  onMinigunReloadedNetwork?: (vehicleEntityId: string, slot: MinigunSlotKey, ammo: number) => void;
+  onVehicleRepairNetwork?: (vehicleEntityId: string, healAmount: number) => void;
+  onVehicleGrappleNetwork?: (vehicleEntityId: string, x: number, y: number, z: number, yaw: number, climbAlt: number, climbAng: number) => void;
+  onVehicleSpecialNetwork?: (vehicleEntityId: string, vehicleId: VehicleId) => void;
+  onEnemyDamageNetwork?: (enemyId: number, damage: number) => void;
+  onSeatClaimNetwork?: (vehicleEntityId: string, seatIndex: number) => void;
+  onVehicleExitNetwork?: () => void;
+  onVehicleBoardNetwork?: (vehicleEntityId: string) => void;
+  onRescuePlayerNetwork?: (targetId: string) => void;
 }
 
 const _v1 = new THREE.Vector3();
@@ -202,6 +263,44 @@ export class ColossalEngine {
   private customizeCloseUp = false;
   private characterAppearance: CharacterAppearance;
   private remoteMeshes = new Map<string, THREE.Group>();
+  private remotePlayerMeta = new Map<
+    string,
+    {
+      onFoot: boolean;
+      vehicleId: VehicleId;
+      skinColor: string;
+      targetX: number;
+      targetY: number;
+      targetZ: number;
+      targetYaw: number;
+    }
+  >();
+  private remoteVehicleMeshes = new Map<
+    string,
+    {
+      mesh: THREE.Group;
+      vehicleId: VehicleId;
+      targetX: number;
+      targetY: number;
+      targetZ: number;
+      targetYaw: number;
+      targetPitch: number;
+    }
+  >();
+
+  // P2P Multiplayer & Multi-Crew state
+  private netRole: NetRole = 'solo';
+  private localPeerId = '';
+  private localVehicleEntityId: string | null = null;
+  private networkRoom: NetworkRoomState | null = null;
+  private netMigrating = false;
+  private hostWorldBroadcastThrottle = 0;
+  private hostEnemyBroadcastThrottle = 0;
+  private destroyedBuildingsMask = 0;
+  private sharedCrewTargetPos = new THREE.Vector3();
+  private sharedCrewTargetYaw = 0;
+  private sharedCrewTargetPitch = 0;
+  private hasSharedCrewTarget = false;
 
   // Pooled effects & instanced environment
   private particleCount = 160;
@@ -595,6 +694,9 @@ export class ColossalEngine {
     this.trauma = Math.min(1, this.trauma + 0.14);
     soundEngine.playPuzzleChime(false);
     this.forceRenderOnce = true;
+    if (this.netRole !== 'solo' && this.localVehicleEntityId) {
+      this.callbacks.onShellLoadedNetwork?.(this.localVehicleEntityId, 6);
+    }
   }
 
   private completeActiveMinigunReload() {
@@ -605,6 +707,13 @@ export class ColossalEngine {
     this.trauma = Math.min(1, this.trauma + 0.12);
     soundEngine.playPuzzleChime(false);
     this.forceRenderOnce = true;
+    if (this.netRole !== 'solo' && this.localVehicleEntityId) {
+      this.callbacks.onMinigunReloadedNetwork?.(
+        this.localVehicleEntityId,
+        this.activeMinigunSlot,
+        this.maxMinigunAmmo
+      );
+    }
   }
 
   private isChamberHoldInputActive(): boolean {
@@ -1096,26 +1205,485 @@ export class ColossalEngine {
     this.squadCount = Math.max(1, Math.min(10, count));
   }
 
+  public setNetMigrating(migrating: boolean) {
+    this.netMigrating = migrating;
+  }
+
+  public syncNetworkRoom(room: NetworkRoomState | null, selfId: string, role: NetRole) {
+    this.netRole = role;
+    this.localPeerId = selfId;
+    this.networkRoom = room;
+
+    if (!room) {
+      this.localVehicleEntityId = null;
+      this.hasSharedCrewTarget = false;
+      this.clearRemoteMeshes();
+      return;
+    }
+
+    this.squadCount = Math.max(1, Math.min(10, room.players.length));
+
+    // Synchronize local operative's shared vehicle & seat occupancy
+    const me = room.players.find((p) => p.id === selfId);
+    if (me) {
+      const prevVehicleEntityId = this.localVehicleEntityId;
+      const prevVehicleId = this.selectedVehicleId;
+      this.localVehicleEntityId = me.vehicleEntityId;
+
+      if (me.vehicleEntityId && !me.onFoot) {
+        const veh = room.vehicles.find((v) => v.entityId === me.vehicleEntityId);
+        if (veh) {
+          const vehicleChanged = veh.vehicleId !== prevVehicleId || prevVehicleEntityId !== veh.entityId;
+          this.selectedVehicleId = veh.vehicleId;
+          this.inVehicle = true;
+          this.vehicleHp = veh.hp;
+          this.vehicleMaxHp = veh.maxHp;
+          this.ammo = veh.ammo;
+          this.maxAmmo = veh.maxAmmo;
+          this.minigunAmmoMap = { ...veh.minigunAmmo };
+
+          if (this.mode === 'mission' && vehicleChanged) {
+            this.rebuildActiveVehicleInterior(veh.vehicleId);
+            this.playerPos.set(veh.x, veh.y, veh.z);
+            this.vehicleYaw = veh.yaw;
+            this.climbPitch = veh.climbPitch;
+            this.vehicleGrappled = veh.grappled;
+            this.onTitanSurface = veh.onTitanSurface;
+            this.climbAltitude = veh.climbAltitude;
+            this.climbAngle = veh.climbAngle;
+            this.sharedCrewTargetPos.set(veh.x, veh.y, veh.z);
+            this.sharedCrewTargetYaw = veh.yaw;
+            this.sharedCrewTargetPitch = veh.climbPitch;
+            this.hasSharedCrewTarget = true;
+          }
+
+          if (me.seatIndex >= 0 && me.seatIndex !== this.activeRoleIndex) {
+            this.applyLocalSeatIndex(me.seatIndex);
+          }
+        }
+      } else if (this.mode === 'mission' && me.onFoot && this.inVehicle) {
+        this.inVehicle = false;
+        this.exitLoaderLoadingStation(true);
+        this.camera.up.set(0, 1, 0);
+        if (this.vehicleInteriorRig) this.vehicleInteriorRig.root.visible = false;
+        this.playerPos.set(me.x, me.y, me.z);
+        this.yaw = me.yaw;
+        this.onTitanSurface = me.onTitanSurface;
+        this.climbAltitude = me.climbHeight;
+        this.climbAngle = me.climbAngle;
+      }
+    }
+
+    // Reconcile remote squad vehicle meshes (hide the exterior of the vehicle we are currently riding inside)
+    const seenVehicles = new Set<string>();
+    for (const v of room.vehicles) {
+      seenVehicles.add(v.entityId);
+      const isLocalInteriorVehicle = this.inVehicle && this.localVehicleEntityId === v.entityId;
+      let entry = this.remoteVehicleMeshes.get(v.entityId);
+      if (!entry || entry.vehicleId !== v.vehicleId) {
+        if (entry) {
+          this.scene.remove(entry.mesh);
+          this.disposeObject3D(entry.mesh);
+        }
+        const mesh = buildVehicleMesh(v.vehicleId, this.textures, v.skin);
+        mesh.position.set(v.x, v.y, v.z);
+        mesh.rotation.order = 'YXZ';
+        mesh.rotation.set(v.climbPitch, v.yaw, 0);
+        this.scene.add(mesh);
+        entry = {
+          mesh,
+          vehicleId: v.vehicleId,
+          targetX: v.x,
+          targetY: v.y,
+          targetZ: v.z,
+          targetYaw: v.yaw,
+          targetPitch: v.climbPitch,
+        };
+        this.remoteVehicleMeshes.set(v.entityId, entry);
+      }
+      entry.targetX = v.x;
+      entry.targetY = v.y;
+      entry.targetZ = v.z;
+      entry.targetYaw = v.yaw;
+      entry.targetPitch = v.climbPitch;
+      entry.mesh.visible = this.mode === 'mission' && !isLocalInteriorVehicle && this.phase !== 'cranial_interior' && this.phase !== 'core_defense';
+    }
+    for (const [vid, entry] of this.remoteVehicleMeshes.entries()) {
+      if (!seenVehicles.has(vid)) {
+        this.scene.remove(entry.mesh);
+        this.disposeObject3D(entry.mesh);
+        this.remoteVehicleMeshes.delete(vid);
+      }
+    }
+
+    // Reconcile remote on-foot operative meshes (seated operatives render inside their shared vehicle mesh)
+    const seenPlayers = new Set<string>();
+    for (const p of room.players) {
+      if (p.id === selfId) continue;
+      seenPlayers.add(p.id);
+      const prevMeta = this.remotePlayerMeta.get(p.id);
+      let mesh = this.remoteMeshes.get(p.id);
+      if (!mesh || !prevMeta || prevMeta.skinColor !== p.skinColor) {
+        if (mesh) {
+          this.scene.remove(mesh);
+          this.disposeObject3D(mesh);
+        }
+        mesh = buildCustomizedOperativeMesh(p.appearance, p.skinColor);
+        mesh.position.set(p.x, p.y, p.z);
+        this.scene.add(mesh);
+        this.remoteMeshes.set(p.id, mesh);
+      }
+      this.remotePlayerMeta.set(p.id, {
+        onFoot: p.onFoot,
+        vehicleId: p.vehicleId,
+        skinColor: p.skinColor,
+        targetX: p.x,
+        targetY: p.y,
+        targetZ: p.z,
+        targetYaw: p.yaw,
+      });
+      mesh.visible = this.mode === 'mission' && p.onFoot;
+    }
+    for (const [id, mesh] of this.remoteMeshes.entries()) {
+      if (!seenPlayers.has(id)) {
+        this.scene.remove(mesh);
+        this.disposeObject3D(mesh);
+        this.remoteMeshes.delete(id);
+        this.remotePlayerMeta.delete(id);
+      }
+    }
+  }
+
+  private clearRemoteMeshes() {
+    for (const mesh of this.remoteMeshes.values()) {
+      this.scene.remove(mesh);
+      this.disposeObject3D(mesh);
+    }
+    this.remoteMeshes.clear();
+    this.remotePlayerMeta.clear();
+    for (const entry of this.remoteVehicleMeshes.values()) {
+      this.scene.remove(entry.mesh);
+      this.disposeObject3D(entry.mesh);
+    }
+    this.remoteVehicleMeshes.clear();
+  }
+
+  private rebuildActiveVehicleInterior(vehicleId: VehicleId) {
+    if (this.vehicleInteriorRig) {
+      this.worldGroup.remove(this.vehicleInteriorRig.root);
+      this.disposeObject3D(this.vehicleInteriorRig.root);
+      this.vehicleInteriorRig = null;
+    }
+    const spec = getVehicleById(vehicleId);
+    this.vehicleInteriorRig = buildVehicleInterior(
+      vehicleId,
+      this.textures,
+      this.characterAppearance.skinColor
+    );
+    this.worldGroup.add(this.vehicleInteriorRig.root);
+    this.vehicleInteriorRig.root.visible = this.inVehicle && this.phase !== 'cranial_interior' && this.phase !== 'core_defense';
+    this.maxAmmo = spec.maxAmmo;
+  }
+
   public syncRemotePlayers(players: RemotePlayerState[], selfId: string) {
+    // Legacy compatibility helper for non-room callers
     const seen = new Set<string>();
     for (const p of players) {
       if (p.id === selfId) continue;
       seen.add(p.id);
+      const prevMeta = this.remotePlayerMeta.get(p.id);
       let mesh = this.remoteMeshes.get(p.id);
-      if (!mesh) {
+      if (!mesh || !prevMeta || prevMeta.onFoot !== p.onFoot || prevMeta.vehicleId !== p.vehicleId) {
+        if (mesh) {
+          this.scene.remove(mesh);
+          this.disposeObject3D(mesh);
+        }
         mesh = p.onFoot ? this.buildOperativeMesh(p.skinColor) : buildVehicleMesh(p.vehicleId, this.textures, p.skinColor);
+        mesh.position.set(p.x, p.y, p.z);
         this.scene.add(mesh);
         this.remoteMeshes.set(p.id, mesh);
       }
+      this.remotePlayerMeta.set(p.id, {
+        onFoot: p.onFoot,
+        vehicleId: p.vehicleId,
+        skinColor: p.skinColor,
+        targetX: p.x,
+        targetY: p.y,
+        targetZ: p.z,
+        targetYaw: p.yaw,
+      });
       mesh.visible = this.mode === 'mission';
-      mesh.position.set(p.x, p.y, p.z);
-      mesh.rotation.y = p.yaw;
     }
     for (const [id, mesh] of this.remoteMeshes.entries()) {
       if (!seen.has(id)) {
         this.scene.remove(mesh);
+        this.disposeObject3D(mesh);
         this.remoteMeshes.delete(id);
+        this.remotePlayerMeta.delete(id);
       }
+    }
+  }
+
+  public applyHostPeerState(room: NetworkRoomState) {
+    if (this.mode !== 'mission') return;
+    this.networkRoom = room;
+    for (const veh of room.vehicles) {
+      const isMyVehicle = this.inVehicle && this.localVehicleEntityId === veh.entityId;
+      if (isMyVehicle) {
+        const iAmDriver = veh.seats[0] === this.localPeerId;
+        if (!iAmDriver) {
+          this.sharedCrewTargetPos.set(veh.x, veh.y, veh.z);
+          this.sharedCrewTargetYaw = veh.yaw;
+          this.sharedCrewTargetPitch = veh.climbPitch;
+          this.hasSharedCrewTarget = true;
+          this.vehicleGrappled = veh.grappled;
+          this.onTitanSurface = veh.onTitanSurface;
+          this.climbAltitude = veh.climbAltitude;
+          this.climbAngle = veh.climbAngle;
+        }
+        const iAmGunner = veh.seats[1] === this.localPeerId;
+        if (!iAmGunner) {
+          this.turretYaw = veh.turretYaw;
+          this.gunPitch = veh.gunPitch;
+        }
+      }
+      const entry = this.remoteVehicleMeshes.get(veh.entityId);
+      if (entry) {
+        entry.targetX = veh.x;
+        entry.targetY = veh.y;
+        entry.targetZ = veh.z;
+        entry.targetYaw = veh.yaw;
+        entry.targetPitch = veh.climbPitch;
+      }
+    }
+    for (const p of room.players) {
+      if (p.id === this.localPeerId) continue;
+      const meta = this.remotePlayerMeta.get(p.id);
+      const mesh = this.remoteMeshes.get(p.id);
+      if (meta && mesh) {
+        meta.onFoot = p.onFoot;
+        meta.targetX = p.x;
+        meta.targetY = p.y;
+        meta.targetZ = p.z;
+        meta.targetYaw = p.yaw;
+        mesh.visible = this.mode === 'mission' && p.onFoot;
+      }
+    }
+  }
+
+  public applyHostWorldFrame(packet: HostWorldStatePacket, room: NetworkRoomState) {
+    if (this.mode !== 'mission') return;
+    this.networkRoom = room;
+    this.titanActionTimer = packet.titanActionTimer;
+    this.titanShaking = packet.titanShaking;
+
+    for (const vs of packet.vehicles) {
+      const veh = room.vehicles[vs.vehicleIdx];
+      if (!veh) continue;
+
+      const isMyVehicle = this.inVehicle && this.localVehicleEntityId === veh.entityId;
+      if (isMyVehicle) {
+        const iAmDriver = veh.seats[0] === this.localPeerId;
+        if (!iAmDriver) {
+          this.sharedCrewTargetPos.set(vs.x, vs.y, vs.z);
+          this.sharedCrewTargetYaw = vs.yaw;
+          this.sharedCrewTargetPitch = vs.climbPitch;
+          this.hasSharedCrewTarget = true;
+          this.vehicleGrappled = vs.grappled;
+          this.onTitanSurface = vs.onTitanSurface;
+          this.climbAltitude = vs.y;
+          this.climbAngle = vs.climbAngle;
+        }
+        const iAmGunner = veh.seats[1] === this.localPeerId;
+        if (!iAmGunner) {
+          this.turretYaw = vs.turretYaw;
+          this.gunPitch = vs.gunPitch;
+        }
+        this.vehicleHp = vs.hp;
+        this.ammo = vs.ammo;
+      }
+
+      const entry = this.remoteVehicleMeshes.get(veh.entityId);
+      if (entry) {
+        entry.targetX = vs.x;
+        entry.targetY = vs.y;
+        entry.targetZ = vs.z;
+        entry.targetYaw = vs.yaw;
+        entry.targetPitch = vs.climbPitch;
+      }
+    }
+
+    for (const ps of packet.players) {
+      const p = room.players[ps.playerIdx];
+      if (!p || p.id === this.localPeerId) continue;
+      const meta = this.remotePlayerMeta.get(p.id);
+      const mesh = this.remoteMeshes.get(p.id);
+      if (meta && mesh) {
+        meta.onFoot = ps.onFoot;
+        meta.targetX = ps.x;
+        meta.targetY = ps.y;
+        meta.targetZ = ps.z;
+        meta.targetYaw = ps.yaw;
+        mesh.visible = this.mode === 'mission' && ps.onFoot;
+      }
+    }
+  }
+
+  public applyHostEnemiesFrame(packet: HostEnemiesStatePacket) {
+    if (this.mode !== 'mission' || this.netRole !== 'peer') return;
+    const seenIds = new Set<number>();
+    const isCranial = this.phase === 'cranial_interior' || this.phase === 'core_defense';
+    const scaleTarget = isCranial ? 1 : 2.6;
+
+    for (const sample of packet.enemies) {
+      seenIds.add(sample.id);
+      let ent = this.enemies.find((e) => e.id === sample.id);
+      if (!ent) {
+        const type = indexToEnemyType(sample.typeIdx);
+        const mesh = buildHorrorEnemyMesh(type);
+        mesh.position.set(sample.x, sample.y, sample.z);
+        mesh.scale.setScalar(scaleTarget);
+        this.scene.add(mesh);
+        ent = {
+          id: sample.id,
+          type,
+          mesh,
+          hp: sample.hp,
+          maxHp: ENEMIES[type].hp,
+          altitude: sample.y,
+          angle: Math.atan2(sample.x, sample.z),
+          x: sample.x,
+          y: sample.y,
+          z: sample.z,
+          attackWindup: 0,
+          stunTimer: sample.stunned ? 1 : 0,
+          koTimer: sample.ko ? 0.25 : 0,
+          spawnTimer: 5,
+          emergeProgress: scaleTarget,
+        };
+        this.enemies.push(ent);
+      } else {
+        ent.hp = sample.hp;
+        ent.x = sample.x;
+        ent.y = sample.y;
+        ent.z = sample.z;
+        ent.stunTimer = sample.stunned ? 0.5 : 0;
+        if (sample.ko && ent.koTimer <= 0) ent.koTimer = 0.35;
+      }
+    }
+
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      if (!seenIds.has(this.enemies[i].id)) {
+        this.scene.remove(this.enemies[i].mesh);
+        this.enemies.splice(i, 1);
+      }
+    }
+  }
+
+  public spawnRemoteWeaponFire(msg: Extract<ReliableP2PMessage, { type: 'weapon:fire' }>) {
+    if (this.mode !== 'mission') return;
+    _v1.set(msg.origin[0], msg.origin[1], msg.origin[2]);
+    _v2.set(msg.dir[0], msg.dir[1], msg.dir[2]).normalize();
+    this.fireProjectile(
+      _v1,
+      _v2,
+      msg.speed,
+      msg.colorHex,
+      true,
+      Boolean(msg.isSpecial),
+      msg.scale,
+      msg.damage,
+      msg.splashRadius
+    );
+    if (msg.vehicleEntityId && msg.vehicleEntityId === this.localVehicleEntityId) {
+      if (msg.weaponType === 'heavy_cannon') {
+        this.cannonFlashIntensity = 1;
+        this.weaponRecoil = Math.max(this.weaponRecoil, 0.7);
+        this.trauma = Math.min(1, this.trauma + 0.14);
+        soundEngine.playWeaponFire('cannon');
+      } else if (msg.weaponType === 'minigun') {
+        this.minigunFlashIntensity = 1;
+        this.minigunSpin = 28;
+        soundEngine.playWeaponFire('rapid');
+      }
+    }
+  }
+
+  public applyRemoteVehicleHit(vehicleEntityId: string, hp: number, hitImpulse: number) {
+    if (this.mode !== 'mission') return;
+    if (this.inVehicle && this.localVehicleEntityId === vehicleEntityId) {
+      this.vehicleHp = Math.max(0, hp);
+      this.trauma = Math.min(1, this.trauma + Math.min(0.45, hitImpulse * 0.3));
+      // Propagate authentic hull-impact shell jolts to our Loader crewmate!
+      this.loaderStation = applyTankHitToLoader(
+        this.loaderStation,
+        hitImpulse,
+        this.elapsedSeconds * 17.3 + hitImpulse * 10
+      );
+      this.minigunReload = applyTankHitToMinigunReload(
+        this.minigunReload,
+        hitImpulse,
+        this.elapsedSeconds * 19.7 + hitImpulse * 10
+      );
+      soundEngine.playImpact(hitImpulse > 0.6);
+    }
+  }
+
+  public applyRemoteVehicleSpecial(vehicleEntityId: string, vehicleId: VehicleId) {
+    if (this.mode !== 'mission') return;
+    if (vehicleId === 'volt_striker') {
+      this.bossStunTimer = 4.0;
+      this.titanShaking = false;
+      for (const e of this.enemies) e.stunTimer = 4.5;
+      soundEngine.playWeaponFire('electric');
+    } else if (vehicleId === 'viper') {
+      this.bossMarkedTimer = 10;
+    } else if (vehicleId === 'medicarrier' && vehicleEntityId === this.localVehicleEntityId) {
+      this.vehicleHp = Math.min(this.vehicleMaxHp, this.vehicleHp + 160);
+      this.playerHp = this.playerMaxHp;
+      soundEngine.playPuzzleChime(true);
+    }
+  }
+
+  public applyRemoteEnemyDamage(enemyId: number, damage: number) {
+    if (this.netRole !== 'host' || this.mode !== 'mission') return;
+    const target = this.enemies.find((e) => e.id === enemyId);
+    if (!target || target.koTimer > 0) return;
+    target.hp -= damage;
+    if (target.hp <= 0) {
+      target.koTimer = 0.35;
+      this.enemiesKilled++;
+    }
+  }
+
+  public applyPlayerRescued(targetId: string) {
+    if (targetId === this.localPeerId) {
+      this.downed = false;
+      this.fallingWarning = false;
+      this.playerHp = Math.max(45, this.playerHp);
+      soundEngine.playPuzzleChime(true);
+    }
+  }
+
+  public applyNetworkBossSyncFull(msg: Extract<ReliableP2PMessage, { type: 'boss:sync' }>) {
+    if (this.mode !== 'mission') return;
+    this.bossHp = Math.min(this.bossHp, msg.bossHp);
+    this.bossArmor = Math.min(this.bossArmor, msg.bossArmor);
+    this.skullArmor = Math.min(this.skullArmor, msg.skullArmor);
+    this.titanShaking = msg.titanShaking;
+    this.titanAttackWarning = msg.titanAttackWarning;
+    this.bossStunTimer = Math.max(this.bossStunTimer, msg.bossStunTimer);
+    this.bossMarkedTimer = Math.max(this.bossMarkedTimer, msg.bossMarkedTimer);
+    this.destroyedBuildingsMask = msg.destroyedBuildingsMask;
+    for (let i = 0; i < Math.min(30, this.buildings.length); i++) {
+      if ((msg.destroyedBuildingsMask & (1 << i)) !== 0) {
+        this.buildings[i].destroyed = true;
+      }
+    }
+    if (msg.phase === 'cranial_interior' && this.phase !== 'cranial_interior' && this.phase !== 'core_defense') {
+      this.enterCranialInterior();
+    } else if (msg.phase === 'titan_collapse' && this.phase !== 'titan_collapse') {
+      this.triggerTitanCollapse();
     }
   }
 
@@ -1129,18 +1697,69 @@ export class ColossalEngine {
     }
   }
 
-  public applyNetworkPuzzleSync(nodesActivated: Record<string, boolean>, charge: number) {
+  public applyNetworkPuzzleSync(nodesActivated: Record<string, boolean>, charge: number, phase?: MissionPhase) {
     if (!this.puzzle) return;
     for (const node of this.puzzle.nodes) {
       if (nodesActivated[node.id]) {
         node.activated = true;
         node.progress = 1;
+        const mesh = this.puzzleNodeMeshes.get(node.id);
+        if (mesh) {
+          const mat = mesh.material as THREE.MeshLambertMaterial;
+          mat.color.setHex(0x10b981);
+          mat.emissive.setHex(0x059669);
+        }
       }
     }
     this.puzzle.chargeProgress = Math.max(this.puzzle.chargeProgress, charge);
+    if (phase === 'core_defense' && this.phase === 'cranial_interior') {
+      this.phase = 'core_defense';
+    }
     if (this.puzzle.chargeProgress >= 1 && !this.puzzle.completed) {
       this.puzzle.completed = true;
       this.triggerTitanCollapse();
+    }
+  }
+
+  private updateRemoteEntities(dt: number) {
+    const smooth = Math.min(1, dt * 12);
+    for (const [id, meta] of this.remotePlayerMeta.entries()) {
+      const mesh = this.remoteMeshes.get(id);
+      if (!mesh || !mesh.visible) continue;
+      mesh.position.x = THREE.MathUtils.lerp(mesh.position.x, meta.targetX, smooth);
+      mesh.position.y = THREE.MathUtils.lerp(mesh.position.y, meta.targetY, smooth);
+      mesh.position.z = THREE.MathUtils.lerp(mesh.position.z, meta.targetZ, smooth);
+      const dyaw = Math.atan2(Math.sin(meta.targetYaw - mesh.rotation.y), Math.cos(meta.targetYaw - mesh.rotation.y));
+      mesh.rotation.y += dyaw * smooth;
+    }
+
+    for (const entry of this.remoteVehicleMeshes.values()) {
+      if (!entry.mesh.visible) continue;
+      entry.mesh.position.x = THREE.MathUtils.lerp(entry.mesh.position.x, entry.targetX, smooth);
+      entry.mesh.position.y = THREE.MathUtils.lerp(entry.mesh.position.y, entry.targetY, smooth);
+      entry.mesh.position.z = THREE.MathUtils.lerp(entry.mesh.position.z, entry.targetZ, smooth);
+      const dyaw = Math.atan2(
+        Math.sin(entry.targetYaw - entry.mesh.rotation.y),
+        Math.cos(entry.targetYaw - entry.mesh.rotation.y)
+      );
+      entry.mesh.rotation.y += dyaw * smooth;
+      entry.mesh.rotation.x = THREE.MathUtils.lerp(entry.mesh.rotation.x, entry.targetPitch, smooth);
+    }
+
+    // Smooth non-driver crewmate inside a shared moving/climbing vehicle
+    if (this.netRole !== 'solo' && this.inVehicle && this.hasSharedCrewTarget && this.localVehicleEntityId && this.networkRoom) {
+      const veh = this.networkRoom.vehicles.find((v) => v.entityId === this.localVehicleEntityId);
+      const iAmDriver = veh ? veh.seats[0] === this.localPeerId : true;
+      if (!iAmDriver) {
+        const crewSmooth = Math.min(1, dt * 16);
+        this.playerPos.lerp(this.sharedCrewTargetPos, crewSmooth);
+        const dyaw = Math.atan2(
+          Math.sin(this.sharedCrewTargetYaw - this.vehicleYaw),
+          Math.cos(this.sharedCrewTargetYaw - this.vehicleYaw)
+        );
+        this.vehicleYaw += dyaw * crewSmooth;
+        this.climbPitch = THREE.MathUtils.lerp(this.climbPitch, this.sharedCrewTargetPitch, crewSmooth);
+      }
     }
   }
 
@@ -1149,26 +1768,35 @@ export class ColossalEngine {
     return this.vehicleInteriorRig.seats[this.activeRoleIndex] ?? this.vehicleInteriorRig.seats[0];
   }
 
+  private applyLocalSeatIndex(roleIdx: number) {
+    const vehicle = getVehicleById(this.selectedVehicleId);
+    if (roleIdx < 0 || roleIdx >= vehicle.crewRoles.length) return;
+    this.activeRoleIndex = roleIdx;
+    this.exitLoaderLoadingStation(true);
+    this.freelookToggle = false;
+    const seat = this.vehicleInteriorRig?.seats[roleIdx];
+    if (seat) {
+      if (seat.kind === 'loader' && this.vehicleInteriorRig) {
+        const mount = this.vehicleInteriorRig.loaderMiniguns[this.activeMinigunSlot];
+        this.loaderEyeCurrent.copy(mount.eyeLocal);
+        this.headYaw = mount.defaultYaw;
+        this.headPitch = 0.06;
+      } else {
+        this.headYaw = seat.defaultYawOffset;
+        this.headPitch = seat.defaultPitch;
+      }
+    }
+    this.forceRenderOnce = true;
+  }
+
   public switchRole(roleIdx: number) {
     const vehicle = getVehicleById(this.selectedVehicleId);
-    if (roleIdx >= 0 && roleIdx < vehicle.crewRoles.length) {
-      this.activeRoleIndex = roleIdx;
-      this.exitLoaderLoadingStation(true);
-      this.freelookToggle = false;
-      const seat = this.vehicleInteriorRig?.seats[roleIdx];
-      if (seat) {
-        if (seat.kind === 'loader' && this.vehicleInteriorRig) {
-          const mount = this.vehicleInteriorRig.loaderMiniguns[this.activeMinigunSlot];
-          this.loaderEyeCurrent.copy(mount.eyeLocal);
-          this.headYaw = mount.defaultYaw;
-          this.headPitch = 0.06;
-        } else {
-          this.headYaw = seat.defaultYawOffset;
-          this.headPitch = seat.defaultPitch;
-        }
-      }
-      this.forceRenderOnce = true;
+    if (roleIdx < 0 || roleIdx >= vehicle.crewRoles.length) return;
+    if (this.netRole !== 'solo' && this.localVehicleEntityId && this.callbacks.onSeatClaimNetwork) {
+      this.callbacks.onSeatClaimNetwork(this.localVehicleEntityId, roleIdx);
+      return;
     }
+    this.applyLocalSeatIndex(roleIdx);
   }
 
   public triggerReload() {
@@ -1195,7 +1823,11 @@ export class ColossalEngine {
     const repairMult = 1 + (this.progression.upgrades.repairSpeed || 0) * 0.18;
     const seatBonus = this.inVehicle && this.getActiveSeat()?.kind === 'mechanic' ? 1.5 : 1.0;
     if (this.inVehicle) {
-      this.vehicleHp = Math.min(this.vehicleMaxHp, this.vehicleHp + 85 * repairMult * seatBonus);
+      const healAmount = 85 * repairMult * seatBonus;
+      this.vehicleHp = Math.min(this.vehicleMaxHp, this.vehicleHp + healAmount);
+      if (this.netRole !== 'solo' && this.localVehicleEntityId) {
+        this.callbacks.onVehicleRepairNetwork?.(this.localVehicleEntityId, healAmount);
+      }
     } else {
       this.playerHp = Math.min(this.playerMaxHp, this.playerHp + 35 * repairMult);
     }
@@ -1203,9 +1835,42 @@ export class ColossalEngine {
     soundEngine.playPuzzleChime(false);
   }
 
+  private findNearestBoardableVehicle(): { entityId: string; name: string; openRole: string } | null {
+    if (!this.networkRoom) return null;
+    let best: { entityId: string; name: string; openRole: string; dist: number } | null = null;
+    for (const v of this.networkRoom.vehicles) {
+      const openIdx = v.seats.findIndex((s) => s === null);
+      if (openIdx === -1) continue;
+      const dist = Math.hypot(this.playerPos.x - v.x, this.playerPos.y - v.y, this.playerPos.z - v.z);
+      if (dist <= 28 && (!best || dist < best.dist)) {
+        const spec = getVehicleById(v.vehicleId);
+        best = {
+          entityId: v.entityId,
+          name: spec.name,
+          openRole: spec.crewRoles[openIdx] || `Seat ${openIdx + 1}`,
+          dist,
+        };
+      }
+    }
+    return best ? { entityId: best.entityId, name: best.name, openRole: best.openRole } : null;
+  }
+
   public toggleVehicleExit() {
     if (this.mode !== 'mission' || this.phase === 'cranial_interior' || this.phase === 'core_defense') return;
     this.exitLoaderLoadingStation(true);
+
+    if (this.netRole !== 'solo' && this.networkRoom) {
+      if (this.inVehicle) {
+        this.callbacks.onVehicleExitNetwork?.();
+      } else {
+        const nearby = this.findNearestBoardableVehicle();
+        if (nearby) {
+          this.callbacks.onVehicleBoardNetwork?.(nearby.entityId);
+        }
+      }
+      return;
+    }
+
     this.inVehicle = !this.inVehicle;
     this.camera.up.set(0, 1, 0);
     if (!this.inVehicle) {
@@ -2411,6 +3076,7 @@ export class ColossalEngine {
 
     this.updateProjectiles(dt, boss);
     this.updateEnemies(dt, elapsed, scaling);
+    this.updateRemoteEntities(dt);
 
     // Throttle HUD React updates to ~10Hz
     this.hudThrottle += dt;
@@ -2419,23 +3085,101 @@ export class ColossalEngine {
       this.callbacks.onHudUpdate(this.buildHudSnapshot(boss, vehicle, scaling));
     }
 
-    // Throttle multiplayer sync to ~8Hz
+    // 20Hz P2P binary state frame (Peer -> Host input or Host local update)
     this.syncThrottle += dt;
-    if (this.syncThrottle >= 0.12 && this.callbacks.onPlayerSyncNetwork) {
+    if (this.syncThrottle >= 0.05) {
       this.syncThrottle = 0;
-      this.callbacks.onPlayerSyncNetwork({
-        x: this.playerPos.x,
-        y: this.playerPos.y,
-        z: this.playerPos.z,
-        yaw: this.inVehicle ? this.vehicleYaw : this.yaw,
-        onFoot: !this.inVehicle,
-        climbHeight: this.climbAltitude,
-        hp: this.playerHp,
-        downed: this.downed,
-        vehicleId: this.selectedVehicleId,
-        crewRole: vehicle.crewRoles[this.activeRoleIndex] || 'Driver',
-      });
+      if (this.callbacks.onPeerStateFrame) {
+        this.callbacks.onPeerStateFrame({
+          onFoot: !this.inVehicle,
+          vehicleEntityId: this.localVehicleEntityId,
+          seatIndex: this.activeRoleIndex,
+          x: this.playerPos.x,
+          y: this.playerPos.y,
+          z: this.playerPos.z,
+          yaw: this.inVehicle ? this.vehicleYaw : this.yaw,
+          pitch: this.pitch,
+          climbPitch: this.climbPitch,
+          grappled: this.vehicleGrappled,
+          onTitanSurface: this.onTitanSurface,
+          climbAltitude: this.climbAltitude,
+          climbAngle: this.climbAngle,
+          turretYaw: this.turretYaw,
+          gunPitch: this.gunPitch,
+          steerInput: this.animSteer,
+          throttleInput: this.animThrottle,
+          activeMinigunSlot: this.activeMinigunSlot,
+          loaderTurnedAround: this.loaderTurnedAround,
+          minigunSpin: this.minigunSpin,
+          hp: this.playerHp,
+          downed: this.downed,
+          falling: this.fallingWarning,
+        });
+      }
+      if (this.callbacks.onPlayerSyncNetwork) {
+        this.callbacks.onPlayerSyncNetwork({
+          x: this.playerPos.x,
+          y: this.playerPos.y,
+          z: this.playerPos.z,
+          yaw: this.inVehicle ? this.vehicleYaw : this.yaw,
+          onFoot: !this.inVehicle,
+          climbHeight: this.climbAltitude,
+          hp: this.playerHp,
+          downed: this.downed,
+          vehicleId: this.selectedVehicleId,
+          crewRole: vehicle.crewRoles[this.activeRoleIndex] || 'Driver',
+        });
+      }
     }
+
+    // Host authoritative binary broadcasts (20Hz world + 12Hz enemies)
+    if (this.netRole === 'host') {
+      this.hostWorldBroadcastThrottle += dt;
+      if (this.hostWorldBroadcastThrottle >= 0.05) {
+        this.hostWorldBroadcastThrottle = 0;
+        this.callbacks.onHostWorldBroadcast?.(
+          this.elapsedSeconds,
+          this.titanActionTimer,
+          this.titanShaking
+        );
+      }
+
+      this.hostEnemyBroadcastThrottle += dt;
+      if (this.hostEnemyBroadcastThrottle >= 0.083) {
+        this.hostEnemyBroadcastThrottle = 0;
+        this.callbacks.onHostEnemiesBroadcast?.(
+          this.elapsedSeconds,
+          this.enemies.map((e) => ({
+            id: e.id,
+            type: e.type,
+            hp: Math.max(0, Math.round(e.hp)),
+            maxHp: e.maxHp,
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            altitude: e.altitude,
+            angle: e.angle,
+            stunned: e.stunTimer > 0,
+            ko: e.koTimer > 0,
+          }))
+        );
+      }
+    }
+  }
+
+  private emitHostBossSnapshot() {
+    if (this.netRole !== 'host') return;
+    this.callbacks.onHostBossSync?.({
+      bossHp: Math.round(this.bossHp),
+      bossArmor: Math.round(this.bossArmor),
+      skullArmor: Math.round(this.skullArmor),
+      phase: this.phase,
+      titanShaking: this.titanShaking,
+      titanAttackWarning: this.titanAttackWarning,
+      bossStunTimer: this.bossStunTimer,
+      bossMarkedTimer: this.bossMarkedTimer,
+      destroyedBuildingsMask: this.destroyedBuildingsMask,
+    });
   }
 
   private updateOutdoorGameplay(
@@ -2465,44 +3209,64 @@ export class ColossalEngine {
       }
     }
 
-    // Titan animation & periodic attacks
+    // Titan animation & periodic attacks (Host-authoritative in multiplayer)
     const titanH = boss.heightMeters * TITAN_VISUAL_SCALE;
     if (this.titanRig && this.bossStunTimer <= 0) {
       this.titanStepTimer += dt;
       animateTitanRig(this.titanRig, elapsed, dt, false);
       this.titanRig.skullPlate.visible = this.skullArmor > 0;
 
-      if (this.titanStepTimer > 5.5) {
-        this.titanStepTimer = 0;
-        soundEngine.playTitanFootstep();
-        this.trauma = Math.min(1, this.trauma + 0.32);
-        // Destroy nearby building
-        const intact = this.buildings.find((b) => !b.destroyed);
-        if (intact) intact.destroyed = true;
-      }
-
-      // Titan attack & shake warnings
-      this.titanActionTimer -= dt;
-      if (this.titanActionTimer <= 1.6 && this.titanActionTimer > 0) {
-        this.titanAttackWarning = this.onTitanSurface ? 'TITAN SHAKING — HOLD SHIFT TO BRACE!' : 'INCOMING TITAN SLAM — EVADE!';
-      }
-      if (this.titanActionTimer <= 0) {
-        this.titanActionTimer = 8.5;
-        this.titanAttackWarning = null;
-        if (this.onTitanSurface) {
-          this.titanShaking = true;
-          this.titanShakeTimer = 2.6;
-          soundEngine.playWarningAlarm();
-        } else {
-          // Ground shockwave
-          const dist = Math.hypot(this.playerPos.x, this.playerPos.z);
-          if (dist < 235) {
-            this.applyPlayerDamage(this.inVehicle ? 48 : 26);
+      if (this.netRole !== 'peer') {
+        if (this.titanStepTimer > 5.5) {
+          this.titanStepTimer = 0;
+          soundEngine.playTitanFootstep();
+          this.trauma = Math.min(1, this.trauma + 0.32);
+          // Destroy nearby building
+          const intactIdx = this.buildings.findIndex((b) => !b.destroyed);
+          if (intactIdx >= 0) {
+            this.buildings[intactIdx].destroyed = true;
+            if (intactIdx < 30) {
+              this.destroyedBuildingsMask |= 1 << intactIdx;
+            }
+            this.emitHostBossSnapshot();
           }
-          _v1.set(0, 6, 40);
-          this.spawnBurst(_v1, 0xf97316, 18, 35);
-          soundEngine.playImpact(true);
-          this.trauma = 0.65;
+        }
+
+        // Titan attack & shake warnings
+        this.titanActionTimer -= dt;
+        const anyClimber =
+          this.onTitanSurface ||
+          Boolean(this.networkRoom?.vehicles.some((v) => v.grappled || v.onTitanSurface)) ||
+          Boolean(this.networkRoom?.players.some((p) => p.onTitanSurface));
+
+        if (this.titanActionTimer <= 1.6 && this.titanActionTimer > 0) {
+          const nextWarn = anyClimber
+            ? 'TITAN SHAKING — HOLD SHIFT TO BRACE!'
+            : 'INCOMING TITAN SLAM — EVADE!';
+          if (this.titanAttackWarning !== nextWarn) {
+            this.titanAttackWarning = nextWarn;
+            this.emitHostBossSnapshot();
+          }
+        }
+        if (this.titanActionTimer <= 0) {
+          this.titanActionTimer = 8.5;
+          this.titanAttackWarning = null;
+          if (anyClimber) {
+            this.titanShaking = true;
+            this.titanShakeTimer = 2.6;
+            soundEngine.playWarningAlarm();
+          } else {
+            // Ground shockwave
+            const dist = Math.hypot(this.playerPos.x, this.playerPos.z);
+            if (dist < 235) {
+              this.applyPlayerDamage(this.inVehicle ? 48 : 26);
+            }
+            _v1.set(0, 6, 40);
+            this.spawnBurst(_v1, 0xf97316, 18, 35);
+            soundEngine.playImpact(true);
+            this.trauma = 0.65;
+          }
+          this.emitHostBossSnapshot();
         }
       }
     }
@@ -2529,7 +3293,9 @@ export class ColossalEngine {
 
     // Titan shake grip test
     if (this.titanShaking) {
-      this.titanShakeTimer -= dt;
+      if (this.netRole !== 'peer') {
+        this.titanShakeTimer -= dt;
+      }
       const brace = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
       const gripRes = stepClimbingGrip({
         currentGrip: this.grip,
@@ -2540,25 +3306,42 @@ export class ColossalEngine {
         hasClimbingVehicle: this.inVehicle && Boolean(vehicle.canClimb),
       });
       this.grip = gripRes.grip;
-      if (gripRes.knockedOff && this.onTitanSurface) {
+      if (gripRes.knockedOff && this.onTitanSurface && !this.inVehicle) {
         this.onTitanSurface = false;
         this.fallingWarning = true;
         this.rescueTimer = 3.5;
         soundEngine.playWarningAlarm();
       }
-      if (this.titanShakeTimer <= 0) {
+      if (this.netRole !== 'peer' && this.titanShakeTimer <= 0) {
         this.titanShaking = false;
+        this.emitHostBossSnapshot();
       }
     } else {
       this.grip = Math.min(100, this.grip + dt * 16);
     }
 
-    // Periodic monster waves emerging from Titan body pores to crawl up & down toward the vehicle
-    this.enemySpawnWaveTimer -= dt;
-    if (this.enemySpawnWaveTimer <= 0) {
-      this.enemySpawnWaveTimer = this.vehicleGrappled ? 4.2 : 6.5;
-      if (this.enemies.length < 14) {
-        this.spawnTitanEnemies(this.vehicleGrappled ? 3 : 2, this.vehicleGrappled || this.onTitanSurface);
+    // Periodic monster waves emerging from Titan body pores (Host-authoritative in multiplayer)
+    if (this.netRole !== 'peer') {
+      this.enemySpawnWaveTimer -= dt;
+      if (this.enemySpawnWaveTimer <= 0) {
+        this.enemySpawnWaveTimer = this.vehicleGrappled ? 4.2 : 6.5;
+        if (this.enemies.length < 14) {
+          this.spawnTitanEnemies(this.vehicleGrappled ? 3 : 2, this.vehicleGrappled || this.onTitanSurface);
+        }
+      }
+    }
+
+    // Revive downed teammate within 12m with [E]
+    if (this.netRole !== 'solo' && !this.downed && this.networkRoom && this.justPressed.has('KeyE')) {
+      const downedMate = this.networkRoom.players.find(
+        (p) =>
+          p.id !== this.localPeerId &&
+          p.downed &&
+          Math.hypot(p.x - this.playerPos.x, p.y - this.playerPos.y, p.z - this.playerPos.z) < 12
+      );
+      if (downedMate) {
+        this.callbacks.onRescuePlayerNetwork?.(downedMate.id);
+        soundEngine.playPuzzleChime(true);
       }
     }
 
@@ -2589,9 +3372,9 @@ export class ColossalEngine {
 
       const grappleRange = Math.max(880, titanH * 0.26);
 
-      // Grapple onto Titan [E] or Breach Skull at Head [E]
+      // Grapple onto Titan [E] or Breach Skull at Head [E] (Driver-controlled in shared vehicle)
       if (this.justPressed.has('KeyE')) {
-        if (!this.vehicleGrappled && distToTitan < grappleRange) {
+        if (!this.vehicleGrappled && canDrive && distToTitan < grappleRange) {
           this.vehicleGrappled = true;
           this.onTitanSurface = true;
           this.phase = 'climbing';
@@ -2605,14 +3388,39 @@ export class ColossalEngine {
           this.vehicleYaw = Math.atan2(lock.sample.nx, lock.sample.nz);
           this.spawnBurst(this.titanSurfacePos, 0x38bdf8, 22, 34);
           soundEngine.playImpact(true);
-          this.spawnTitanEnemies(6, true);
+          if (this.netRole !== 'peer') {
+            this.spawnTitanEnemies(6, true);
+          }
+          if (this.netRole !== 'solo' && this.localVehicleEntityId) {
+            this.callbacks.onVehicleGrappleNetwork?.(
+              this.localVehicleEntityId,
+              this.titanSurfacePos.x,
+              this.titanSurfacePos.y,
+              this.titanSurfacePos.z,
+              this.vehicleYaw,
+              this.climbAltitude,
+              this.climbAngle
+            );
+          }
         } else if (this.vehicleGrappled && this.climbAltitude >= titanH * 0.85) {
           this.enterCranialInterior();
+          if (this.netRole === 'host') {
+            this.emitHostBossSnapshot();
+          } else if (this.netRole === 'peer') {
+            this.callbacks.onBossDamageNetwork?.(0, 0, 0, 'cranial_interior');
+          }
           return;
         }
       }
 
-      if (this.vehicleGrappled) {
+      const isSharedPassenger = this.netRole !== 'solo' && !canDrive;
+
+      if (isSharedPassenger) {
+        // Non-driver crewmates track the Driver's streamed transform smoothly via updateRemoteEntities()
+        if (this.vehicleGrappled) {
+          this.phase = this.climbAltitude >= titanH * 0.85 ? 'skull_breach' : 'climbing';
+        }
+      } else if (this.vehicleGrappled) {
         // Only the Driver seat can drive UP & DOWN the 2x colossal Titan toward its head
         const climbSpeed = Math.max(175, vehicle.speed * 7.8) * engineMult;
         this.climbAltitude = THREE.MathUtils.clamp(
@@ -3249,6 +4057,19 @@ export class ColossalEngine {
         weaponCfg.damage,
         weaponCfg.splashRadius
       );
+      if (this.netRole !== 'solo') {
+        this.callbacks.onWeaponFireNetwork?.({
+          vehicleEntityId: this.localVehicleEntityId,
+          weaponType: 'heavy_cannon',
+          origin: [_v1.x, _v1.y, _v1.z],
+          dir: [_v2.x, _v2.y, _v2.z],
+          speed: weaponCfg.projectileSpeed,
+          scale: weaponCfg.projectileScale,
+          colorHex,
+          damage: weaponCfg.damage,
+          splashRadius: weaponCfg.splashRadius,
+        });
+      }
       const soundKind =
         vehicle.id === 'volt_striker'
           ? 'electric'
@@ -3283,6 +4104,20 @@ export class ColossalEngine {
         weaponCfg.damage,
         0
       );
+      if (this.netRole !== 'solo') {
+        this.callbacks.onWeaponFireNetwork?.({
+          vehicleEntityId: this.localVehicleEntityId,
+          weaponType: 'minigun',
+          minigunSlot: this.activeMinigunSlot,
+          origin: [_v1.x, _v1.y, _v1.z],
+          dir: [_v2.x, _v2.y, _v2.z],
+          speed: 320,
+          scale: 0.48,
+          colorHex: 0x38bdf8,
+          damage: weaponCfg.damage,
+          splashRadius: 0,
+        });
+      }
       soundEngine.playWeaponFire('rapid');
     }
   }
@@ -3290,6 +4125,9 @@ export class ColossalEngine {
   private activateVehicleSpecial(vehicle: ReturnType<typeof getVehicleById>, boss: ReturnType<typeof getBossById>) {
     const titanH = boss.heightMeters * TITAN_VISUAL_SCALE;
     this.specialCooldown = 8;
+    if (this.netRole !== 'solo' && this.localVehicleEntityId) {
+      this.callbacks.onVehicleSpecialNetwork?.(this.localVehicleEntityId, vehicle.id);
+    }
     if (vehicle.healPower) {
       this.vehicleHp = Math.min(this.vehicleMaxHp, this.vehicleHp + 160);
       this.playerHp = this.playerMaxHp;
@@ -3328,15 +4166,33 @@ export class ColossalEngine {
     this.camera.getWorldDirection(_v2).normalize();
     const colorHex = _color.set(vehicle.accentColor).getHex();
     this.fireProjectile(_v1, _v2, 480, colorHex, true, true, 3.0, 420, 32);
+    if (this.netRole !== 'solo') {
+      this.callbacks.onWeaponFireNetwork?.({
+        vehicleEntityId: this.localVehicleEntityId,
+        weaponType: 'special',
+        origin: [_v1.x, _v1.y, _v1.z],
+        dir: [_v2.x, _v2.y, _v2.z],
+        speed: 480,
+        scale: 3.0,
+        colorHex,
+        damage: 420,
+        splashRadius: 32,
+        isSpecial: true,
+      });
+    }
     soundEngine.playWeaponFire(vehicle.id === 'obliterator' ? 'plasma' : 'cannon');
     this.trauma = 0.4;
   }
 
   private updateProjectiles(dt: number, boss: ReturnType<typeof getBossById>) {
     const titanH = boss.heightMeters * TITAN_VISUAL_SCALE;
+    const vehicle = getVehicleById(this.selectedVehicleId);
     let dirty = false;
 
     const applyMonsterHit = (e: EnemyEntity, dmg: number) => {
+      if (this.netRole === 'peer') {
+        this.callbacks.onEnemyDamageNetwork?.(e.id, dmg);
+      }
       e.hp -= dmg;
       this.damageDealt += dmg;
       this.score += Math.round(dmg * 0.4);
@@ -3364,7 +4220,7 @@ export class ColossalEngine {
       let deactivate = false;
 
       if (proj.isPlayer) {
-        // Check enemy hits first (guns are strictly for fighting monsters swarming the Titan & skull!)
+        // Check enemy hits first
         let hitEnemy = false;
         for (const e of this.enemies) {
           if (e.koTimer > 0) continue;
@@ -3385,6 +4241,37 @@ export class ColossalEngine {
           radial < 168 &&
           proj.pos.y >= 0 &&
           proj.pos.y <= titanH;
+
+        if (hitTitanHide && !hitEnemy) {
+          const hittingSkull = proj.pos.y >= titanH * 0.82;
+          const hittingWeakPoint = this.bossMarkedTimer > 0 || (proj.pos.y >= titanH * 0.45 && proj.pos.y <= titanH * 0.65);
+          const dmgRes = calculateWeaponDamage({
+            vehicle,
+            upgrades: this.progression.upgrades,
+            bossArmorRemaining: this.bossArmor,
+            skullArmorRemaining: this.skullArmor,
+            hittingWeakPoint,
+            hittingSkull,
+            crewEfficiency: 1,
+            isSpecial: proj.isSpecial,
+          });
+          // Scale down chip damage from rapid minigun vs heavy cannon
+          const scaleFactor = proj.splashRadius > 0 ? 1 : 0.18;
+          const armorDmg = Math.round(dmgRes.armorDamage * scaleFactor);
+          const hpDmg = Math.round(dmgRes.hpDamage * scaleFactor);
+          const skullDmg = Math.round(dmgRes.skullDamage * scaleFactor);
+          if (armorDmg + hpDmg + skullDmg > 0) {
+            this.damageDealt += armorDmg + hpDmg + skullDmg;
+            if (this.netRole !== 'peer') {
+              this.bossArmor = Math.max(0, this.bossArmor - armorDmg);
+              this.bossHp = Math.max(0, this.bossHp - hpDmg);
+              this.skullArmor = Math.max(0, this.skullArmor - skullDmg);
+            }
+            if (this.netRole !== 'solo') {
+              this.callbacks.onBossDamageNetwork?.(armorDmg, hpDmg, skullDmg, this.phase);
+            }
+          }
+        }
 
         if (hitEnemy || hitTitanHide) {
           if (proj.splashRadius > 0) {
@@ -3422,12 +4309,90 @@ export class ColossalEngine {
     }
   }
 
+  private getNearestSquadTarget(ex: number, ey: number, ez: number): {
+    x: number;
+    y: number;
+    z: number;
+    onTitanSurface: boolean;
+    climbAngle: number;
+    isLocal: boolean;
+    vehicleEntityId: string | null;
+  } {
+    let best = {
+      x: this.playerPos.x,
+      y: this.playerPos.y,
+      z: this.playerPos.z,
+      onTitanSurface: this.onTitanSurface,
+      climbAngle: this.climbAngle,
+      isLocal: true,
+      vehicleEntityId: this.inVehicle ? this.localVehicleEntityId : null,
+    };
+    let bestDist = Math.hypot(best.x - ex, best.y - ey, best.z - ez);
+
+    if (this.netRole === 'host' && this.networkRoom) {
+      for (const v of this.networkRoom.vehicles) {
+        if (!v.seats.some((s) => s !== null)) continue;
+        const d = Math.hypot(v.x - ex, v.y - ey, v.z - ez);
+        if (d < bestDist) {
+          bestDist = d;
+          best = {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+            onTitanSurface: v.grappled || v.onTitanSurface,
+            climbAngle: v.climbAngle,
+            isLocal: v.entityId === this.localVehicleEntityId && this.inVehicle,
+            vehicleEntityId: v.entityId,
+          };
+        }
+      }
+      for (const p of this.networkRoom.players) {
+        if (!p.onFoot || p.downed || p.id === this.localPeerId) continue;
+        const d = Math.hypot(p.x - ex, p.y - ey, p.z - ez);
+        if (d < bestDist) {
+          bestDist = d;
+          best = {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            onTitanSurface: p.onTitanSurface,
+            climbAngle: p.climbAngle,
+            isLocal: false,
+            vehicleEntityId: null,
+          };
+        }
+      }
+    }
+    return best;
+  }
+
   private updateEnemies(dt: number, elapsed: number, scaling: ReturnType<typeof computeScalingProfile>) {
+    // Peers render enemies directly from Host 12Hz binary snapshots with smooth interpolation
+    if (this.netRole === 'peer') {
+      const smooth = Math.min(1, dt * 14);
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const e = this.enemies[i];
+        if (e.koTimer > 0) {
+          e.koTimer -= dt;
+          e.mesh.rotation.x += dt * 7;
+          e.mesh.scale.setScalar(Math.max(0.01, e.koTimer * 2.5));
+          continue;
+        }
+        e.mesh.position.x = THREE.MathUtils.lerp(e.mesh.position.x, e.x, smooth);
+        e.mesh.position.y = THREE.MathUtils.lerp(
+          e.mesh.position.y,
+          e.y + Math.sin(elapsed * 12 + e.id) * 0.18,
+          smooth
+        );
+        e.mesh.position.z = THREE.MathUtils.lerp(e.mesh.position.z, e.z, smooth);
+        e.mesh.lookAt(this.playerPos.x, this.playerPos.y, this.playerPos.z);
+      }
+      return;
+    }
+
     const boss = getBossById(this.selectedBossId);
     const titanH = boss.heightMeters * TITAN_VISUAL_SCALE;
     const isCranial = this.phase === 'cranial_interior' || this.phase === 'core_defense';
-    const targetAlt = this.onTitanSurface ? Math.max(24, this.playerPos.y) : 18;
-    const targetAng = this.onTitanSurface ? this.climbAngle : Math.atan2(this.playerPos.x, this.playerPos.z);
 
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
@@ -3454,6 +4419,9 @@ export class ColossalEngine {
       }
 
       const spec = ENEMIES[e.type];
+      const tgt = this.getNearestSquadTarget(e.x, e.y, e.z);
+      const targetAlt = tgt.onTitanSurface ? Math.max(24, tgt.y) : 18;
+      const targetAng = tgt.onTitanSurface ? tgt.climbAngle : Math.atan2(tgt.x, tgt.z);
 
       if (spec.behavior === 'spawner') {
         e.spawnTimer -= dt;
@@ -3482,7 +4450,7 @@ export class ColossalEngine {
           this.scene.add(crawler);
           this.enemies.push(cEnt);
         }
-      } else if (spec.behavior === 'alarm' && Math.hypot(this.playerPos.x - e.x, this.playerPos.y - e.y, this.playerPos.z - e.z) < 55) {
+      } else if (spec.behavior === 'alarm' && Math.hypot(tgt.x - e.x, tgt.y - e.y, tgt.z - e.z) < 55) {
         e.spawnTimer -= dt;
         if (e.spawnTimer <= 0) {
           e.spawnTimer = 9;
@@ -3491,28 +4459,30 @@ export class ColossalEngine {
       }
 
       if (isCranial) {
-        const dx = this.playerPos.x - e.x;
-        const dy = this.playerPos.y - e.y;
-        const dz = this.playerPos.z - e.z;
+        const dx = tgt.x - e.x;
+        const dy = tgt.y - e.y;
+        const dz = tgt.z - e.z;
         const dist = Math.hypot(dx, dy, dz);
         if (dist < 45 && dist > 2.4) {
           const moveSpd = spec.behavior === 'ambusher' && dist < 24 ? spec.speed * 1.45 : spec.speed;
           e.x += (dx / dist) * moveSpd * dt;
           e.y += (dy / dist) * moveSpd * dt;
           e.z += (dz / dist) * moveSpd * dt;
-          e.mesh.lookAt(this.playerPos.x, this.playerPos.y, this.playerPos.z);
+          e.mesh.lookAt(tgt.x, tgt.y, tgt.z);
         } else if (dist <= 3.2) {
           e.attackWindup += dt;
           if (e.attackWindup >= 0.45) {
             e.attackWindup = 0;
-            this.applyPlayerDamage(spec.damage);
+            if (tgt.isLocal) {
+              this.applyPlayerDamage(spec.damage);
+            }
           }
         }
       } else {
-        // Monsters crawl UP and DOWN the Titan's real 3D body surface directly toward the climbing vehicle
+        // Monsters crawl UP and DOWN the Titan's real 3D body surface toward the nearest climbing vehicle/operative
         const surfR = e.surfaceRadius ?? Math.max(120, titanH * 0.105);
-        const distToPlayer = Math.hypot(this.playerPos.x - e.x, this.playerPos.y - e.y, this.playerPos.z - e.z);
-        const moveSpd = (spec.behavior === 'ambusher' && distToPlayer < 45 ? spec.speed * 1.45 : spec.speed) * 1.55;
+        const distToTarget = Math.hypot(tgt.x - e.x, tgt.y - e.y, tgt.z - e.z);
+        const moveSpd = (spec.behavior === 'ambusher' && distToTarget < 45 ? spec.speed * 1.45 : spec.speed) * 1.55;
 
         const stepped = stepSurfaceCrawlerTowardTarget({
           altitude: e.altitude,
@@ -3540,16 +4510,24 @@ export class ColossalEngine {
           e.y = e.altitude;
           e.z = Math.cos(e.angle) * surfR;
         }
-        e.mesh.lookAt(this.playerPos.x, this.playerPos.y, this.playerPos.z);
+        e.mesh.lookAt(tgt.x, tgt.y, tgt.z);
 
-        const attackRange = this.inVehicle ? 11.5 : 3.4;
-        if (distToPlayer <= attackRange) {
+        const attackRange = tgt.vehicleEntityId ? 11.5 : 3.4;
+        if (distToTarget <= attackRange) {
           e.attackWindup += dt;
           if (e.attackWindup >= 0.65) {
             e.attackWindup = 0;
-            this.applyPlayerDamage(spec.damage);
-            if (spec.behavior === 'attacher') {
-              this.grip = Math.max(0, this.grip - 10);
+            if (tgt.isLocal) {
+              this.applyPlayerDamage(spec.damage);
+              if (spec.behavior === 'attacher') {
+                this.grip = Math.max(0, this.grip - 10);
+              }
+            } else if (this.netRole === 'host' && tgt.vehicleEntityId && this.networkRoom) {
+              const remoteVeh = this.networkRoom.vehicles.find((v) => v.entityId === tgt.vehicleEntityId);
+              if (remoteVeh) {
+                const nextHp = Math.max(0, remoteVeh.hp - spec.damage);
+                this.callbacks.onHostVehicleHit?.(remoteVeh.entityId, nextHp, Math.min(1.4, spec.damage / 22));
+              }
             }
           }
         }
@@ -3561,7 +4539,7 @@ export class ColossalEngine {
   }
 
   private applyPlayerDamage(amount: number) {
-    if (this.outcome !== 'none') return;
+    if (this.outcome !== 'none' || this.netMigrating) return;
     if (this.inVehicle) {
       this.vehicleHp = Math.max(0, this.vehicleHp - amount);
       this.playerHp = Math.max(1, this.playerHp - Math.round(amount * 0.2));
@@ -3578,8 +4556,15 @@ export class ColossalEngine {
         hitStrength,
         this.elapsedSeconds * 19.7 + amount
       );
+      if (this.netRole === 'host' && this.localVehicleEntityId) {
+        this.callbacks.onHostVehicleHit?.(this.localVehicleEntityId, this.vehicleHp, hitStrength);
+      }
       if (this.vehicleHp <= 0) {
-        this.inVehicle = false;
+        if (this.netRole !== 'solo') {
+          this.callbacks.onVehicleExitNetwork?.();
+        } else {
+          this.inVehicle = false;
+        }
         this.exitLoaderLoadingStation(true);
         this.spawnBurst(this.playerPos, 0xf97316, 22, 24);
         soundEngine.playImpact(true);
@@ -3588,7 +4573,12 @@ export class ColossalEngine {
       this.playerHp = Math.max(0, this.playerHp - amount);
       this.trauma = Math.min(1, this.trauma + 0.35);
       if (this.playerHp <= 0) {
-        this.finishMission(false);
+        if (this.netRole !== 'solo' && (this.networkRoom?.players.length ?? 1) > 1) {
+          this.downed = true;
+          soundEngine.playWarningAlarm();
+        } else {
+          this.finishMission(false);
+        }
       }
     }
   }
@@ -3721,9 +4711,40 @@ export class ColossalEngine {
       }
     }
 
+    const downedNearby =
+      this.netRole !== 'solo' && !this.downed && this.networkRoom
+        ? this.networkRoom.players.find(
+            (p) =>
+              p.id !== this.localPeerId &&
+              p.downed &&
+              Math.hypot(p.x - this.playerPos.x, p.y - this.playerPos.y, p.z - this.playerPos.z) < 12
+          )
+        : null;
+    const nearbyBoardable = !this.inVehicle && this.netRole !== 'solo' ? this.findNearestBoardableVehicle() : null;
+
+    if (downedNearby) {
+      interactPrompt = `Press [E] to Revive Downed Operative ${downedNearby.name}!`;
+    } else if (!interactPrompt && nearbyBoardable) {
+      interactPrompt = `Press [F] to Board ${nearbyBoardable.name} (Open: ${nearbyBoardable.openRole})`;
+    }
+
+    const activeNetVeh =
+      this.netRole !== 'solo' && this.localVehicleEntityId && this.networkRoom
+        ? this.networkRoom.vehicles.find((v) => v.entityId === this.localVehicleEntityId)
+        : null;
+
+    const seatOccupants: Array<string | null> | undefined = activeNetVeh
+      ? activeNetVeh.seats.map((peerId) => {
+          if (!peerId) return null;
+          return this.networkRoom?.players.find((p) => p.id === peerId)?.name ?? 'Operative';
+        })
+      : undefined;
+
     const aiCrewActive =
       scaling.aiCrewCount > 0
-        ? vehicle.crewRoles.filter((_, idx) => idx !== this.activeRoleIndex).slice(0, scaling.aiCrewCount)
+        ? vehicle.crewRoles
+            .filter((_, idx) => idx !== this.activeRoleIndex && (!activeNetVeh || !activeNetVeh.seats[idx]))
+            .slice(0, scaling.aiCrewCount)
         : [];
 
     return {
@@ -3767,6 +4788,7 @@ export class ColossalEngine {
       puzzle: this.puzzle,
       interactPrompt,
       aiCrewActive,
+      seatOccupants,
       playerCount: this.squadCount,
       outcome: this.outcome,
     };

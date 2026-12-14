@@ -18,6 +18,8 @@ interface MissionHudProps {
   onToggleVehicle: () => void;
   radioFeed: RadioMessage[];
   onSendRadio: (text: string) => void;
+  migratingReason?: string | null;
+  seatNotice?: string | null;
 }
 
 export const MissionHud: React.FC<MissionHudProps> = ({
@@ -30,6 +32,8 @@ export const MissionHud: React.FC<MissionHudProps> = ({
   onPause,
   onSwitchRole,
   radioFeed,
+  migratingReason,
+  seatNotice,
 }) => {
   const boss = getBossById(bossId);
   const vehicle = getVehicleById(vehicleId);
@@ -158,12 +162,18 @@ export const MissionHud: React.FC<MissionHudProps> = ({
                 {seatSlots.map((slot) => {
                   const roleName = vehicle.crewRoles[slot.roleIndex] || `Seat ${slot.roleIndex + 1}`;
                   const isActive = slot.roleIndex === hud.activeRoleIndex;
+                  const occupantName = hud.seatOccupants?.[slot.roleIndex] ?? null;
+                  const occupiedByTeammate = Boolean(occupantName && !isActive);
                   return (
                     <button
                       key={slot.roleIndex}
                       type="button"
                       tabIndex={-1}
-                      title={`[${slot.roleIndex + 1}] ${roleName}`}
+                      title={
+                        occupiedByTeammate
+                          ? `[${slot.roleIndex + 1}] ${roleName} — ${occupantName}`
+                          : `[${slot.roleIndex + 1}] ${roleName}`
+                      }
                       aria-label={`Seat ${slot.roleIndex + 1}: ${roleName}`}
                       aria-pressed={isActive}
                       data-seat-index={slot.roleIndex}
@@ -179,7 +189,9 @@ export const MissionHud: React.FC<MissionHudProps> = ({
                       className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-150 cursor-pointer ${
                         isActive
                           ? 'w-3.5 h-3.5 bg-red-500 border-2 border-amber-200 shadow-[0_0_8px_rgba(239,68,68,0.95)] scale-105'
-                          : 'w-3 h-3 bg-stone-900/95 border border-stone-500/85 hover:border-stone-200 hover:bg-stone-700'
+                          : occupiedByTeammate
+                            ? 'w-3 h-3 bg-sky-500 border border-sky-200 shadow-[0_0_6px_rgba(56,189,248,0.85)]'
+                            : 'w-3 h-3 bg-stone-900/95 border border-stone-500/85 hover:border-stone-200 hover:bg-stone-700'
                       }`}
                     />
                   );
@@ -246,6 +258,18 @@ export const MissionHud: React.FC<MissionHudProps> = ({
           <circle cx="13" cy="13" r="7" fill="none" stroke="#d6d3d1" strokeWidth="1" />
           <circle cx="13" cy="13" r="1.4" fill="#dc2626" />
         </svg>
+
+        {migratingReason && (
+          <div className="mt-5 px-3.5 py-1 bg-sky-950/90 border border-sky-500/80 text-sky-200 font-mono-num text-[11px] uppercase tracking-wider text-center mx-4">
+            Transferring Squad Host... ({migratingReason})
+          </div>
+        )}
+
+        {seatNotice && (
+          <div className="mt-3 px-3 py-1 bg-amber-950/90 border border-amber-500/80 text-amber-200 font-mono-num text-[11px] text-center mx-4">
+            {seatNotice}
+          </div>
+        )}
 
         {hud.titanAttackWarning && (
           <div className="mt-7 px-3.5 py-1 bg-red-950/88 border border-red-600/85 text-red-200 font-display font-bold text-xs uppercase tracking-wider text-center mx-4">

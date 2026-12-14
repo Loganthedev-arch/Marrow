@@ -7,10 +7,9 @@ import { TitleScreen } from './components/TitleScreen';
 import { soundEngine } from './game/audio';
 import { BOSSES, DEFAULT_PROGRESSION, getBossById } from './game/data';
 import { ColossalEngine, type GraphicsQuality } from './game/engine';
-import { MultiplayerClient } from './game/multiplayer';
+import { P2PMultiplayerSession, type SignalingStatus } from './game/multiplayer';
 import {
   calculateMissionRewards,
-  getBossScaledStats,
   getUpgradeCost,
   normalizeCharacterAppearance,
 } from './game/rules';
@@ -97,7 +96,8 @@ const INITIAL_HUD: MissionHudSnapshot = {
 export default function App() {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ColossalEngine | null>(null);
-  const mpRef = useRef<MultiplayerClient | null>(null);
+  const mpRef = useRef<P2PMultiplayerSession | null>(null);
+  const seatNoticeTimerRef = useRef<number | null>(null);
 
   const [screen, setScreen] = useState<GameScreenState>('title');
   const [customizeReturnTo, setCustomizeReturnTo] = useState<'title' | 'hq'>('title');
@@ -108,7 +108,7 @@ export default function App() {
   });
   const [selectedVehicleId, setSelectedVehicleId] = useState<VehicleId>('titan_breaker');
   const [squadCount, setSquadCount] = useState(1);
-  const [playerName, setPlayerName] = useState('Operative-1');
+  const [playerName, setPlayerName] = useState(() => `Operative-${Math.floor(10 + Math.random() * 90)}`);
 
   const [activeStation, setActiveStation] = useState<HqStationId>(null);
   const [nearbyStation, setNearbyStation] = useState<string | null>(null);
@@ -119,7 +119,14 @@ export default function App() {
   const [radioFeed, setRadioFeed] = useState<RadioMessage[]>([]);
 
   const [room, setRoom] = useState<RoomState | null>(null);
+  const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('connecting');
+  const [joiningRoomCode, setJoiningRoomCode] = useState<string | null>(() => {
+    const code = new URLSearchParams(window.location.search).get('room');
+    return code ? code.trim().toUpperCase() : null;
+  });
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [seatNotice, setSeatNotice] = useState<string | null>(null);
+  const [migratingReason, setMigratingReason] = useState<string | null>(null);
 
   const [outcomeData, setOutcomeData] = useState<{
     victory: boolean;
@@ -130,12 +137,21 @@ export default function App() {
     unlockedTrophy: string | null;
   } | null>(null);
 
+  const flashSeatNotice = useCallback((msg: string) => {
+    setSeatNotice(msg);
+    if (seatNoticeTimerRef.current !== null) clearTimeout(seatNoticeTimerRef.current);
+    seatNoticeTimerRef.current = window.setTimeout(() => {
+      setSeatNotice(null);
+      seatNoticeTimerRef.current = null;
+    }, 3200);
+  }, []);
+
   // Sync document.body.dataset.state
   useEffect(() => {
     document.body.dataset.state = screen;
   }, [screen]);
 
-  // Persist progression locally
+  // Persist progression locally & keep P2P profile synced
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(progression));
@@ -143,7 +159,16 @@ export default function App() {
       // Ignore storage quota errors
     }
     engineRef.current?.updateProgression(progression);
+    mpRef.current?.updateLocalProfile({
+      appearance: progression.characterAppearance,
+      cosmetics: progression.selectedCosmetics,
+      upgrades: progression.upgrades,
+    });
   }, [progression]);
+
+  useEffect(() => {
+    mpRef.current?.updateLocalProfile({ name: playerName, vehicleId: selectedVehicleId });
+  }, [playerName, selectedVehicleId]);
 
   const startMission = useCallback(
     (bossId: BossId, vehicleId: VehicleId, count: number) => {
@@ -186,46 +211,124 @@ export default function App() {
     selectedBossId,
     selectedVehicleId,
     squadCount,
+    playerName,
     room,
     startMission,
+    flashSeatNotice,
   });
   refs.current = {
     progression,
     selectedBossId,
     selectedVehicleId,
     squadCount,
+    playerName,
     room,
     startMission,
+    flashSeatNotice,
   };
 
-  // Mount Three.js engine & WebSocket multiplayer once
+  const buildLocalProfile = useCallback(
+    () => ({
+      name: refs.current.playerName || 'Operative-1',
+      vehicleId: refs.current.selectedVehicleId,
+      appearance: refs.current.progression.characterAppearance,
+      cosmetics: refs.current.progression.selectedCosmetics,
+      upgrades: refs.current.progression.upgrades,
+    }),
+    []
+  );
+
+  // Mount Three.js engine & P2P WebRTC MultiplayerSession once
   useEffect(() => {
     const host = canvasHostRef.current;
     if (!host) return;
 
-    const mp = new MultiplayerClient({
-      onRoomState: (r) => {
-        setRoom(r);
-        setRoomError(null);
-        setSelectedBossId(r.bossId);
-        engineRef.current?.updateSquadCount(r.players.length);
-        engineRef.current?.syncRemotePlayers(r.players, mp.playerId);
+    const mp = new P2PMultiplayerSession(
+      {
+        name: refs.current.playerName,
+        vehicleId: refs.current.selectedVehicleId,
+        appearance: refs.current.progression.characterAppearance,
+        cosmetics: refs.current.progression.selectedCosmetics,
+        upgrades: refs.current.progression.upgrades,
       },
-      onMissionLaunched: (r) => {
-        setRoom(r);
-        refs.current.startMission(r.bossId, refs.current.selectedVehicleId, r.players.length);
-      },
-      onBossSync: (bossHp, bossArmor, skullArmor, phase) => {
-        engineRef.current?.applyNetworkBossSync(bossHp, bossArmor, skullArmor, phase);
-      },
-      onPuzzleSync: (nodesActivated, charge) => {
-        engineRef.current?.applyNetworkPuzzleSync(nodesActivated, charge);
-      },
-      onRadioMessage: (msg) => {
-        setRadioFeed((prev) => [...prev.slice(-5), msg]);
-      },
-      onError: (err) => setRoomError(err),
-    });
+      {
+        onSignalingStatus: (status) => setSignalingStatus(status),
+        onRoomUpdated: (netRoom, legacyRoom, role) => {
+          setRoom(legacyRoom);
+          setRoomError(null);
+          if (netRoom) {
+            setJoiningRoomCode(null);
+            setSelectedBossId(netRoom.bossId);
+            const me = netRoom.players.find((p) => p.id === mp.playerId);
+            if (me && me.vehicleId !== refs.current.selectedVehicleId) {
+              setSelectedVehicleId(me.vehicleId);
+            }
+          }
+          engineRef.current?.syncNetworkRoom(netRoom, mp.playerId, role);
+        },
+        onMissionLaunched: (netRoom, _enemies, role) => {
+          setJoiningRoomCode(null);
+          const me = netRoom.players.find((p) => p.id === mp.playerId);
+          const effectiveVehicle = me?.vehicleId || refs.current.selectedVehicleId;
+          setSelectedVehicleId(effectiveVehicle);
+          setSelectedBossId(netRoom.bossId);
+          refs.current.startMission(netRoom.bossId, effectiveVehicle, netRoom.players.length);
+          engineRef.current?.syncNetworkRoom(netRoom, mp.playerId, role);
+        },
+        onReturnToHq: (netRoom) => {
+          setOutcomeData(null);
+          setScreen('hq');
+          setActiveStation('lobby');
+          const me = netRoom.players.find((p) => p.id === mp.playerId);
+          engineRef.current?.enterHeadquarters(me?.vehicleId || refs.current.selectedVehicleId, netRoom.bossId);
+        },
+        onHostPeerStateSynced: (netRoom) => {
+          engineRef.current?.applyHostPeerState(netRoom);
+        },
+        onWorldStateFrame: (packet, netRoom) => {
+          engineRef.current?.applyHostWorldFrame(packet, netRoom);
+        },
+        onEnemiesStateFrame: (packet) => {
+          engineRef.current?.applyHostEnemiesFrame(packet);
+        },
+        onRemoteWeaponFired: (msg) => {
+          engineRef.current?.spawnRemoteWeaponFire(msg);
+        },
+        onVehicleHit: (vehicleEntityId, hp, hitImpulse) => {
+          engineRef.current?.applyRemoteVehicleHit(vehicleEntityId, hp, hitImpulse);
+        },
+        onVehicleSpecial: (vehicleEntityId, vehicleId) => {
+          engineRef.current?.applyRemoteVehicleSpecial(vehicleEntityId, vehicleId);
+        },
+        onBossSync: (msg) => {
+          engineRef.current?.applyNetworkBossSyncFull(msg);
+        },
+        onPuzzleSync: (nodesActivated, charge, phase) => {
+          engineRef.current?.applyNetworkPuzzleSync(nodesActivated, charge, phase);
+        },
+        onEnemyDamageFromPeer: (enemyId, damage) => {
+          engineRef.current?.applyRemoteEnemyDamage(enemyId, damage);
+        },
+        onPlayerRescued: (targetId, rescuer) => {
+          engineRef.current?.applyPlayerRescued(targetId);
+          refs.current.flashSeatNotice(`${rescuer} revived an operative!`);
+        },
+        onRadioMessage: (msg) => {
+          setRadioFeed((prev) => [...prev.slice(-5), msg]);
+        },
+        onMigratingChange: (migrating, reason) => {
+          setMigratingReason(migrating ? reason || 'Electing new host' : null);
+          engineRef.current?.setNetMigrating(migrating);
+        },
+        onSeatNotice: (notice) => {
+          refs.current.flashSeatNotice(notice);
+        },
+        onError: (err) => {
+          setJoiningRoomCode(null);
+          setRoomError(err);
+        },
+      }
+    );
     mpRef.current = mp;
 
     const engine = new ColossalEngine(
@@ -261,8 +364,53 @@ export default function App() {
         onPuzzleNetwork: (nodeId, activated, charge, phase) => {
           mpRef.current?.sendPuzzleInteract(nodeId, activated, charge, phase);
         },
-        onPlayerSyncNetwork: (state) => {
-          mpRef.current?.sendPlayerUpdate(state);
+        onPeerStateFrame: (state) => {
+          mpRef.current?.sendPeerLocalState(state);
+        },
+        onHostWorldBroadcast: (simTimeSeconds, titanActionTimer, titanShaking) => {
+          mpRef.current?.broadcastHostWorldFrame(simTimeSeconds, titanActionTimer, titanShaking);
+        },
+        onHostEnemiesBroadcast: (simTimeSeconds, enemies) => {
+          mpRef.current?.broadcastHostEnemiesFrame(simTimeSeconds, enemies);
+        },
+        onHostBossSync: (params) => {
+          mpRef.current?.syncBossStateFromHost(params);
+        },
+        onHostVehicleHit: (vehicleEntityId, newHp, hitImpulse) => {
+          mpRef.current?.broadcastVehicleHitFromHost(vehicleEntityId, newHp, hitImpulse);
+        },
+        onWeaponFireNetwork: (payload) => {
+          mpRef.current?.sendWeaponFire(payload);
+        },
+        onShellLoadedNetwork: (vehicleEntityId, delta) => {
+          mpRef.current?.sendShellLoaded(vehicleEntityId, delta);
+        },
+        onMinigunReloadedNetwork: (vehicleEntityId, slot, ammo) => {
+          mpRef.current?.sendMinigunReloaded(vehicleEntityId, slot, ammo);
+        },
+        onVehicleRepairNetwork: (vehicleEntityId, healAmount) => {
+          mpRef.current?.sendVehicleRepair(vehicleEntityId, healAmount);
+        },
+        onVehicleGrappleNetwork: (vehicleEntityId, x, y, z, yaw, climbAlt, climbAng) => {
+          mpRef.current?.sendVehicleGrapple(vehicleEntityId, x, y, z, yaw, climbAlt, climbAng);
+        },
+        onVehicleSpecialNetwork: (vehicleEntityId, vehicleId) => {
+          mpRef.current?.sendVehicleSpecial(vehicleEntityId, vehicleId);
+        },
+        onEnemyDamageNetwork: (enemyId, damage) => {
+          mpRef.current?.sendEnemyDamage(enemyId, damage);
+        },
+        onSeatClaimNetwork: (vehicleEntityId, seatIndex) => {
+          mpRef.current?.claimSeat(vehicleEntityId, seatIndex);
+        },
+        onVehicleExitNetwork: () => {
+          mpRef.current?.exitVehicle();
+        },
+        onVehicleBoardNetwork: (vehicleEntityId) => {
+          mpRef.current?.boardVehicle(vehicleEntityId);
+        },
+        onRescuePlayerNetwork: (targetId) => {
+          mpRef.current?.sendRescuePlayer(targetId, refs.current.playerName || 'Operative');
         },
       },
       refs.current.selectedBossId
@@ -272,7 +420,19 @@ export default function App() {
 
     const params = new URLSearchParams(window.location.search);
     const initialBoss = refs.current.selectedBossId;
-    if (params.get('autostart') === '1') {
+    const inviteRoomCode = params.get('room');
+    if (inviteRoomCode) {
+      setScreen('hq');
+      setActiveStation('lobby');
+      engine.enterHeadquarters(refs.current.selectedVehicleId, initialBoss);
+      mp.joinRoom(inviteRoomCode, {
+        name: refs.current.playerName || 'Operative',
+        vehicleId: refs.current.selectedVehicleId,
+        appearance: refs.current.progression.characterAppearance,
+        cosmetics: refs.current.progression.selectedCosmetics,
+        upgrades: refs.current.progression.upgrades,
+      });
+    } else if (params.get('autostart') === '1') {
       refs.current.startMission(initialBoss, 'titan_breaker', 1);
     }
 
@@ -284,6 +444,7 @@ export default function App() {
 
     return () => {
       window.removeEventListener('colossal:open_station', onOpenStation);
+      if (seatNoticeTimerRef.current !== null) clearTimeout(seatNoticeTimerRef.current);
       engine.dispose();
       mp.dispose();
     };
@@ -315,12 +476,15 @@ export default function App() {
   }, [screen]);
 
   const handleDeploy = () => {
-    const effectiveCount = room ? room.players.length : squadCount;
-    if (room && room.hostId === mpRef.current?.playerId) {
-      const scaled = getBossScaledStats(selectedBossId, effectiveCount);
-      mpRef.current.startMission(scaled.maxHp, scaled.armorHp, scaled.skullArmorHp);
+    if (room) {
+      if (room.hostId === mpRef.current?.playerId) {
+        mpRef.current.startMission();
+      } else {
+        flashSeatNotice('Only the Squad Host can deploy the mission.');
+      }
+      return;
     }
-    startMission(selectedBossId, selectedVehicleId, effectiveCount);
+    startMission(selectedBossId, selectedVehicleId, squadCount);
   };
 
   const handlePurchaseUpgrade = (key: UpgradeKey) => {
@@ -351,7 +515,12 @@ export default function App() {
     const idx = BOSSES.findIndex((b) => b.id === selectedBossId);
     const nextBoss = BOSSES[(idx + 1) % BOSSES.length];
     setSelectedBossId(nextBoss.id);
-    startMission(nextBoss.id, selectedVehicleId, room ? room.players.length : squadCount);
+    if (room && room.hostId === mpRef.current?.playerId) {
+      mpRef.current.selectBoss(nextBoss.id);
+      mpRef.current.startMission();
+    } else {
+      startMission(nextBoss.id, selectedVehicleId, room ? room.players.length : squadCount);
+    }
   };
 
   return (
@@ -401,13 +570,15 @@ export default function App() {
           onSelectVehicle={(id) => {
             setSelectedVehicleId(id);
             engineRef.current?.refreshHqShowcaseVehicle(id);
+            if (room) {
+              mpRef.current?.spawnOrChangeOwnVehicle(id, progression.selectedCosmetics.vehicleSkin);
+            }
           }}
           selectedBossId={selectedBossId}
           onSelectBoss={(id) => {
             setSelectedBossId(id);
             if (room && room.hostId === mpRef.current?.playerId) {
-              const scaled = getBossScaledStats(id, room.players.length);
-              mpRef.current.selectBoss(id, scaled.maxHp, scaled.armorHp, scaled.skullArmorHp);
+              mpRef.current.selectBoss(id);
             }
           }}
           progression={progression}
@@ -419,15 +590,28 @@ export default function App() {
             engineRef.current?.updateSquadCount(n);
           }}
           room={room}
+          localPlayerId={mpRef.current?.playerId || ''}
+          signalingStatus={signalingStatus}
+          joiningRoomCode={joiningRoomCode}
           playerName={playerName}
           onChangePlayerName={setPlayerName}
-          onCreateRoom={() =>
-            mpRef.current?.createRoom(playerName || 'Operative-1', selectedVehicleId, 'Driver', selectedBossId, '#b91c1c')
-          }
-          onJoinRoom={(code) =>
-            mpRef.current?.joinRoom(code, playerName || 'Operative', selectedVehicleId, 'Main Gunner', '#d97706')
+          onCreateRoom={() => mpRef.current?.createRoom(buildLocalProfile(), selectedBossId)}
+          onJoinRoom={(code) => {
+            setJoiningRoomCode(code.trim().toUpperCase() || null);
+            mpRef.current?.joinRoom(code, buildLocalProfile());
+          }}
+          onLeaveRoom={() => {
+            setJoiningRoomCode(null);
+            mpRef.current?.leaveRoom();
+          }}
+          onToggleRoomLock={(locked) => mpRef.current?.setRoomLocked(locked)}
+          onKickPeer={(peerId) => mpRef.current?.kickPeer(peerId)}
+          onClaimSeat={(vehicleEntityId, seatIndex) => mpRef.current?.claimSeat(vehicleEntityId, seatIndex)}
+          onSpawnOwnVehicle={() =>
+            mpRef.current?.spawnOrChangeOwnVehicle(selectedVehicleId, progression.selectedCosmetics.vehicleSkin)
           }
           roomError={roomError}
+          seatNotice={seatNotice}
           onDeploy={handleDeploy}
           onOpenCustomize={() => openCustomize('hq')}
           onReturnTitle={() => {
@@ -468,6 +652,8 @@ export default function App() {
               ]);
             }
           }}
+          migratingReason={migratingReason}
+          seatNotice={seatNotice}
         />
       )}
 
@@ -487,8 +673,19 @@ export default function App() {
             engineRef.current?.setPaused(false);
             setScreen('playing');
           }}
-          onRestart={() => startMission(selectedBossId, selectedVehicleId, room ? room.players.length : squadCount)}
-          onReturnHq={enterHq}
+          onRestart={() => {
+            if (room && room.hostId === mpRef.current?.playerId) {
+              mpRef.current.startMission();
+            } else {
+              startMission(selectedBossId, selectedVehicleId, room ? room.players.length : squadCount);
+            }
+          }}
+          onReturnHq={() => {
+            if (room && room.hostId === mpRef.current?.playerId) {
+              mpRef.current.returnToHq();
+            }
+            enterHq();
+          }}
         />
       )}
 
@@ -501,9 +698,20 @@ export default function App() {
           creditsEarned={outcomeData.creditsEarned}
           unlockedSkins={outcomeData.unlockedSkins}
           unlockedTrophy={outcomeData.unlockedTrophy}
-          onRetry={() => startMission(selectedBossId, selectedVehicleId, room ? room.players.length : squadCount)}
+          onRetry={() => {
+            if (room && room.hostId === mpRef.current?.playerId) {
+              mpRef.current.startMission();
+            } else {
+              startMission(selectedBossId, selectedVehicleId, room ? room.players.length : squadCount);
+            }
+          }}
           onNextBoss={handleNextBoss}
-          onReturnHq={enterHq}
+          onReturnHq={() => {
+            if (room && room.hostId === mpRef.current?.playerId) {
+              mpRef.current.returnToHq();
+            }
+            enterHq();
+          }}
         />
       )}
     </main>

@@ -4,7 +4,9 @@ import {
   BURJ_KHALIFA_HEIGHT_M,
   UPGRADE_LABELS,
   VEHICLES,
+  getVehicleById,
 } from '../game/data';
+import { formatRoomCode, type SignalingStatus } from '../game/multiplayer';
 import { computeScalingProfile, getUpgradeCost } from '../game/rules';
 import type {
   BossId,
@@ -30,11 +32,20 @@ interface HeadquartersOverlayProps {
   squadCount: number;
   onChangeSquadCount: (n: number) => void;
   room: RoomState | null;
+  localPlayerId: string;
+  signalingStatus: SignalingStatus;
+  joiningRoomCode?: string | null;
   playerName: string;
   onChangePlayerName: (name: string) => void;
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
+  onLeaveRoom: () => void;
+  onToggleRoomLock: (locked: boolean) => void;
+  onKickPeer: (peerId: string) => void;
+  onClaimSeat: (vehicleEntityId: string, seatIndex: number) => void;
+  onSpawnOwnVehicle: () => void;
   roomError: string | null;
+  seatNotice?: string | null;
   onDeploy: () => void;
   onOpenCustomize: () => void;
   onReturnTitle: () => void;
@@ -54,20 +65,40 @@ export const HeadquartersOverlay: React.FC<HeadquartersOverlayProps> = ({
   squadCount,
   onChangeSquadCount,
   room,
+  localPlayerId,
+  signalingStatus,
+  joiningRoomCode,
   playerName,
   onChangePlayerName,
   onCreateRoom,
   onJoinRoom,
+  onLeaveRoom,
+  onToggleRoomLock,
+  onKickPeer,
+  onClaimSeat,
+  onSpawnOwnVehicle,
   roomError,
+  seatNotice,
   onDeploy,
   onOpenCustomize,
   onReturnTitle,
 }) => {
   const [joinCode, setJoinCode] = useState('');
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const selectedBoss = BOSSES.find((b) => b.id === selectedBossId) || BOSSES[0];
   const selectedVehicle = VEHICLES.find((v) => v.id === selectedVehicleId) || VEHICLES[0];
   const effectivePlayers = room ? room.players.length : squadCount;
   const scaling = computeScalingProfile(effectivePlayers);
+  const isHost = Boolean(room && room.hostId === localPlayerId);
+
+  const handleCopyInvite = () => {
+    if (!room) return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${room.code}`;
+    navigator.clipboard?.writeText(url).then(() => {
+      setCopiedInvite(true);
+      window.setTimeout(() => setCopiedInvite(false), 2000);
+    }).catch(() => {});
+  };
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-5">
@@ -344,7 +375,36 @@ export const HeadquartersOverlay: React.FC<HeadquartersOverlayProps> = ({
             <div className="space-y-5">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="p-4 bg-slate-900/90 border border-slate-700 space-y-3">
-                  <div className="text-xs font-bold uppercase tracking-wider text-slate-400">Operative Callsign & Multiplayer Room</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                      Operative Callsign &amp; Direct P2P Room
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono-num uppercase px-2 py-0.5 bg-slate-950 border ${
+                        signalingStatus === 'connected'
+                          ? 'border-emerald-700 text-emerald-400'
+                          : signalingStatus === 'connecting'
+                            ? 'border-amber-700 text-amber-300'
+                            : 'border-rose-700 text-rose-400'
+                      }`}
+                    >
+                      {signalingStatus === 'connected'
+                        ? 'Signaling Online · WebRTC STUN'
+                        : signalingStatus === 'connecting'
+                          ? 'Signaling Connecting...'
+                          : 'Signaling Offline'}
+                    </span>
+                  </div>
+                  {signalingStatus === 'offline' && (
+                    <div className="text-[11px] font-mono-num text-rose-300 bg-rose-950/60 border border-rose-800 px-2.5 py-1.5">
+                      Cannot reach room signaling server (<code className="text-rose-200">/ws</code>). Start the game via <code className="text-amber-300">npm run dev</code> (Express server) rather than a static server.
+                    </div>
+                  )}
+                  {!room && joiningRoomCode && (
+                    <div className="text-xs font-mono-num text-sky-300 bg-sky-950/60 border border-sky-700 px-2.5 py-1.5">
+                      Joining Squad Room {formatRoomCode(joiningRoomCode)}...
+                    </div>
+                  )}
                   <input
                     type="text"
                     value={playerName}
@@ -353,36 +413,79 @@ export const HeadquartersOverlay: React.FC<HeadquartersOverlayProps> = ({
                     aria-label="Operative Callsign"
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-700 text-sm text-slate-100"
                   />
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={onCreateRoom}
-                      className="px-4 py-2 bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold uppercase cursor-pointer"
-                    >
-                      Create Squad Room
-                    </button>
-                    <input
-                      type="text"
-                      value={joinCode}
-                      onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                      placeholder="ROOM CODE"
-                      aria-label="Squad Room Code"
-                      className="w-28 px-3 py-2 bg-slate-950 border border-slate-700 text-xs font-mono-num text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => onJoinRoom(joinCode)}
-                      className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 text-xs font-bold uppercase cursor-pointer"
-                    >
-                      Join Room
-                    </button>
-                  </div>
-                  {roomError && <div className="text-xs text-rose-400">{roomError}</div>}
-                  {room && (
-                    <div className="text-xs font-mono-num text-emerald-400">
-                      Connected to Room {room.code} · {room.players.length}/10 Operatives
+                  {!room ? (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={onCreateRoom}
+                        className="px-4 py-2 bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold uppercase cursor-pointer"
+                      >
+                        Create Squad Room
+                      </button>
+                      <input
+                        type="text"
+                        value={joinCode}
+                        onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                        placeholder="K7M-4XP"
+                        aria-label="Squad Room Code"
+                        className="w-32 px-3 py-2 bg-slate-950 border border-slate-700 text-xs font-mono-num text-slate-100 uppercase tracking-widest"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onJoinRoom(joinCode)}
+                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 text-xs font-bold uppercase cursor-pointer"
+                      >
+                        Join Room
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-950 border border-emerald-700/70">
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                            Squad Room Code {isHost ? '· You Are Host' : '· Connected to Host'}
+                          </div>
+                          <div className="font-mono-num text-lg font-bold tracking-[0.18em] text-emerald-400">
+                            {formatRoomCode(room.code)}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleCopyInvite}
+                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-slate-950 text-[11px] font-bold uppercase cursor-pointer"
+                          >
+                            {copiedInvite ? 'Copied Link!' : 'Copy Invite Link'}
+                          </button>
+                          {isHost && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleRoomLock(!room.locked)}
+                              className={`px-3 py-1.5 text-[11px] font-bold uppercase border cursor-pointer ${
+                                room.locked
+                                  ? 'bg-amber-900/60 border-amber-500 text-amber-300'
+                                  : 'bg-slate-800 border-slate-600 text-slate-200 hover:bg-slate-700'
+                              }`}
+                            >
+                              {room.locked ? 'Locked' : 'Lock Room'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={onLeaveRoom}
+                            className="px-3 py-1.5 bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-200 text-[11px] font-bold uppercase cursor-pointer"
+                          >
+                            Leave
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[11px] font-mono-num text-slate-400">
+                        {room.players.length}/10 Operatives · Epoch #{room.hostEpoch ?? 1}
+                      </div>
                     </div>
                   )}
+                  {roomError && <div className="text-xs text-rose-400">{roomError}</div>}
+                  {seatNotice && <div className="text-xs text-amber-400">{seatNotice}</div>}
                 </div>
 
                 <div className="p-4 bg-slate-900/90 border border-slate-700 space-y-3">
@@ -412,18 +515,142 @@ export const HeadquartersOverlay: React.FC<HeadquartersOverlayProps> = ({
               </div>
 
               {room && (
-                <div className="border-t border-slate-700 pt-3">
-                  <div className="text-xs text-slate-400 mb-2">Active Squad Roster</div>
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                    {room.players.map((p) => (
-                      <div key={p.id} className="p-2 bg-slate-900 border border-slate-700 text-xs font-mono-num">
-                        <div className="font-bold text-slate-100 truncate">{p.name}</div>
-                        <div className="text-amber-400 text-[11px]">{p.vehicleId}</div>
-                        <div className="text-slate-400 text-[11px]">{p.crewRole}</div>
+                <>
+                  {/* Shared Multi-Crew Vehicle Seating Motor Pool */}
+                  <div className="border-t border-slate-700 pt-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Shared Multi-Crew Squad Vehicles
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Click any open seat to crew a squadmate&apos;s vehicle together, or bring your own vehicle ({selectedVehicle.name}).
+                        </div>
                       </div>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={onSpawnOwnVehicle}
+                        className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold uppercase cursor-pointer"
+                      >
+                        Bring Own {selectedVehicle.name}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {(room.vehicles ?? []).map((veh, vIdx) => {
+                        const spec = getVehicleById(veh.vehicleId);
+                        return (
+                          <div key={veh.entityId} className="p-3 bg-slate-900/95 border border-slate-700 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="font-display font-bold text-sm text-slate-100">
+                                  Unit {vIdx + 1}: {spec.name}
+                                </div>
+                                <div className="text-[11px] font-mono-num text-amber-400">
+                                  {spec.classification}
+                                </div>
+                              </div>
+                              <span className="text-[11px] font-mono-num text-slate-400">
+                                {veh.seats.filter(Boolean).length}/{veh.seats.length} Crew
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {veh.seats.map((occupantId, seatIdx) => {
+                                const roleName = spec.crewRoles[seatIdx] || `Seat ${seatIdx + 1}`;
+                                const occupant = occupantId
+                                  ? room.players.find((p) => p.id === occupantId)
+                                  : null;
+                                const isMine = occupantId === localPlayerId;
+                                const occupiedByOther = Boolean(occupantId && !isMine);
+                                return (
+                                  <button
+                                    key={seatIdx}
+                                    type="button"
+                                    disabled={occupiedByOther}
+                                    onClick={() => onClaimSeat(veh.entityId, seatIdx)}
+                                    className={`text-left px-2.5 py-1.5 border text-[11px] font-mono-num transition-colors ${
+                                      isMine
+                                        ? 'bg-red-900/70 border-red-500 text-stone-100 cursor-default'
+                                        : occupiedByOther
+                                          ? 'bg-slate-950/90 border-sky-700/70 text-sky-300 cursor-not-allowed'
+                                          : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-emerald-500 hover:text-emerald-300 cursor-pointer'
+                                    }`}
+                                  >
+                                    <div className="font-bold truncate">
+                                      [{seatIdx + 1}] {roleName}
+                                    </div>
+                                    <div className="text-[10px] truncate opacity-85">
+                                      {isMine
+                                        ? 'YOU'
+                                        : occupant
+                                          ? occupant.name
+                                          : 'OPEN · Click to Board'}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
+
+                  {/* Active Squad Roster & P2P Connection Status */}
+                  <div className="border-t border-slate-700 pt-3">
+                    <div className="text-xs text-slate-400 mb-2">Active Squad Roster &amp; P2P Links</div>
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                      {room.players.map((p) => {
+                        const isPlayerHost = p.id === room.hostId;
+                        const status = p.connectionStatus || 'connected';
+                        return (
+                          <div key={p.id} className="p-2 bg-slate-900 border border-slate-700 text-xs font-mono-num space-y-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-bold text-slate-100 truncate">
+                                {p.name}
+                              </span>
+                              {isPlayerHost && (
+                                <span className="text-[9px] px-1 bg-amber-500/20 border border-amber-500/60 text-amber-300">
+                                  HOST
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-amber-400 text-[11px] truncate">{p.crewRole}</div>
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span
+                                className={
+                                  status === 'connected'
+                                    ? 'text-emerald-400'
+                                    : status === 'failed'
+                                      ? 'text-rose-400'
+                                      : 'text-amber-300'
+                                }
+                              >
+                                {status === 'connected'
+                                  ? p.rttMs
+                                    ? `P2P ${p.rttMs}ms`
+                                    : 'P2P Direct'
+                                  : status === 'failed'
+                                    ? 'NAT Blocked'
+                                    : 'Connecting...'}
+                              </span>
+                              {isHost && p.id !== localPlayerId && (
+                                <button
+                                  type="button"
+                                  onClick={() => onKickPeer(p.id)}
+                                  className="text-rose-400 hover:text-rose-300 underline cursor-pointer"
+                                >
+                                  Kick
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           )}

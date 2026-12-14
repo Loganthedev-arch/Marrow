@@ -220,17 +220,24 @@ export interface RemotePlayerState {
   name: string;
   vehicleId: VehicleId;
   crewRole: CrewRole;
+  vehicleEntityId?: string | null;
+  seatIndex?: number;
   x: number;
   y: number;
   z: number;
   yaw: number;
+  pitch?: number;
   onFoot: boolean;
+  onTitanSurface?: boolean;
   climbHeight: number;
+  climbAngle?: number;
   hp: number;
   maxHp: number;
   downed: boolean;
   ready: boolean;
   skinColor: string;
+  connectionStatus?: 'connecting' | 'connected' | 'reconnecting' | 'failed';
+  rttMs?: number;
 }
 
 export interface RadioMessage {
@@ -241,12 +248,22 @@ export interface RadioMessage {
   timestamp: number;
 }
 
+export interface RoomVehicleSummary {
+  entityId: string;
+  vehicleId: VehicleId;
+  ownerPeerId: string;
+  seats: Array<string | null>;
+}
+
 export interface RoomState {
   code: string;
   hostId: string;
+  hostEpoch?: number;
   bossId: BossId;
   inMission: boolean;
+  locked?: boolean;
   players: RemotePlayerState[];
+  vehicles?: RoomVehicleSummary[];
   bossHp: number;
   bossMaxHp: number;
   bossArmor: number;
@@ -295,6 +312,8 @@ export interface MissionHudSnapshot {
   puzzle: PuzzleState | null;
   interactPrompt: string | null;
   aiCrewActive: string[];
+  /** Human teammate callsign occupying each seat index (null if open/AI) */
+  seatOccupants?: Array<string | null>;
   playerCount: number;
   outcome: 'none' | 'victory' | 'defeat';
 }
